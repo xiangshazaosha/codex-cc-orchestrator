@@ -28,6 +28,8 @@ independent; do not claim this is OSI-approved open source.
 
 ## Dispatch
 
+Codex prepares the task context as needed, deciding whether to write documents and which ones; aim for CC to understand, implement and validate independently, without a fixed document checklist.
+
 Send only `job_id`, `cwd`, goal, allowed scope, material constraints, inaccessible facts/artifacts, and checkable acceptance; CC locates files. Request summary, changed/evidence paths, checks, and blockers—not code dumps, full logs, or hidden reasoning.
 
 Always pass `project_root` as the trusted active Codex workspace root or the explicitly selected project root. `cwd` must equal it or be inside it. Never infer it from the MCP process, guess it, or pass a drive root. It temporarily authorizes only that job even outside `ALLOWED_PROJECT_ROOTS`; review inherits it and continue cannot widen it.

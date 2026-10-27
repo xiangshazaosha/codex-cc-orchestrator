@@ -11,6 +11,7 @@ before making architectural changes.
 ## Non-negotiable architecture
 
 - Codex is the intelligent orchestrator.
+- Codex prepares the task context as needed, deciding whether to write documents and which ones; aim for CC to understand, implement and validate independently, without a fixed document checklist.
 - This MCP server is a thin, deterministic job runner and session manager.
 - Do not add semantic task decomposition inside the MCP server.
 - Do not let the MCP server invent acceptance criteria.

@@ -2,6 +2,8 @@
 
 Read only for critical bottlenecks, ineffective repairs, difficult algorithms/modeling, or visuals. These are routing cues, not a benchmark or guaranteed ceiling. Model aliases, provider bridges, and available tools must be verified separately. Do not change settings while routing.
 
+Codex prepares the task context as needed, deciding whether to write documents and which ones; aim for CC to understand, implement and validate independently, without a fixed document checklist.
+
 ## Critical work and ineffective repairs
 
 Codex may derive and implement the smallest decisive bottleneck directly when concrete evidence indicates CC is a poor fit; no failed CC attempt is required. Useful signals are long-chain reasoning without a cheap oracle, tightly coupled state/concurrency/lifecycle invariants, contradictory cross-module evidence, or fine visual ambiguity that determines implementation. Ordinary unfamiliar code, difficulty, or an unknown root cause alone still fits bounded CC investigation.
