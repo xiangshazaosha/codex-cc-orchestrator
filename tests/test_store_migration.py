@@ -73,6 +73,10 @@ async def test_legacy_db_is_migrated_and_readable(tmp_db_path):
         assert {
             "execution_session_confirmed", "review_session_confirmed",
             "execution_error_json", "review_error_json",
+            "revision", "activity_json", "workflow_json", "verification_json",
+            "execution_meta_json", "review_meta_json", "stage_deadline_at",
+            "soft_deadline_at", "budget_exhausted", "soft_budget_exceeded",
+            "active_stage",
         } <= _columns(tmp_db_path)
         job = await store.get_job("legacy-1")
         assert job is not None
@@ -88,6 +92,10 @@ async def test_legacy_db_is_migrated_and_readable(tmp_db_path):
         assert {"owner_id", "execution_result_json", "review_result_json"} <= _columns(tmp_db_path)
         assert job["owner_id"] is None
         assert job["execution_result"] is None and job["review_result"] is None
+        assert job["revision"] == 0  # legacy rows keep a readable zero cursor
+        assert job["activity"] is None and job["workflow"] is None
+        assert job["budget_exhausted"] is False and job["soft_budget_exceeded"] is False
+        assert job["active_stage"] is None
         assert (await store.get_usage("legacy-1")).total.calls == 0
         assert (await store.get_usage("legacy-1")).total.input_tokens is None
         assert await store.get_invocations("legacy-1") == []
@@ -122,6 +130,8 @@ async def test_fresh_db_has_project_root_column(tmp_db_path):
         assert created["project_root"] == "D:/proj"
         assert created["execution_status"] is None
         assert created["execution_session_confirmed"] is False
+        assert created["revision"] == 1
+        assert created["activity"]["phase"] == "queued"
         assert (await store.get_job("fresh-1"))["project_root"] == "D:/proj"
     finally:
         await store.close()

@@ -5,11 +5,9 @@
 
 ## 通用角色模型
 
-主脑按需补齐任务说明，是否编写文档、写哪些由任务决定；以执行者能准确理解、独立实施和验证为准，不设固定文档清单。
-
 ```text
 主脑 / Commander Agent
-  ├─ 做需求、架构、边界和最终验收
+  ├─ 做需求、架构、边界和普通交接，不做最终验收
   └─ 产生 task + scope + acceptance + cwd
                  │
                  ▼
@@ -47,10 +45,16 @@ Worker 和 Reviewer 可以使用同一 Agent 的不同会话，也可以使用�
 - MCP 只做确定性调度、状态和权限校验，不拆任务、不创造验收标准。
 - `job_id` 永久绑定 task、acceptance、`cwd`、`project_root` 和 session。
 - `project_root` 只授权当前 job；`continue_task` 不得切换或扩大目录。
-- Review 使用全新只读会话，不能恢复执行会话，也不能修改项目。
+- Review 使用全新会话，默认只读，不能恢复执行会话，也不能修改正式实现。显式 opt-in 的
+  固定快照验证只允许在快照内添加测试并运行调用方批准的命令；没有实际工具/OS 边界时
+  必须报告 unsupported，不能把复制目录或只读检查说成隔离。
 - 只有执行端确认过的 execution session 才能 resume。
 - 超时、取消或协议中断保存为对应 stage `INCOMPLETE`，不得冒充完成。
-- `review=false` 不得产生隐藏 Review 或额外模型调用。
+- `review=false` 不得产生隐藏 Review 或额外模型调用。自动返修只在显式配置、有限轮次和
+  预算内发生，不得暗中增加调用。
+- 后台/等待/取消：`wait_job` 超时不取消；取消请求由实际持有任务的进程停止并清理后才
+  ACK，ACK 前不得开始替代写入，不杀共享服务。
+- 模型/effort 透传；只记录执行端报告值，未知为 unknown，不探测身份、不自动升档。
 - stdout 只输出 MCP 协议；日志只写 stderr。
 - 一个 MCP 进程处理多次 Tool Call；并发和 SQLite 原子状态规则保持不变。
 
@@ -70,7 +74,7 @@ Worker 和 Reviewer 可以使用同一 Agent 的不同会话，也可以使用�
 目标：把“点将台”从 Codex → Claude Code 迁移为：
 - 主脑/编排端：{COMMANDER_AGENT}
 - 执行端：{WORKER_AGENT}
-- Reviewer：{REVIEWER_AGENT；默认 WORKER_AGENT 的全新只读会话}
+- Reviewer：{REVIEWER_AGENT；默认 WORKER_AGENT 的全新只读会话；运行时验证需固定快照与批准命令}
 - 原项目：{SOURCE_DIR}
 - 新项目：{TARGET_DIR}
 
@@ -78,7 +82,7 @@ Worker 和 Reviewer 可以使用同一 Agent 的不同会话，也可以使用�
 1. 编排端是否支持本地 STDIO MCP、结构化 Tool Result 和规则文件/Skill；
 2. 执行端是否支持指定 cwd、启动并返回稳定 session、恢复原 session、工具权限控制、
    结构化输出、超时和取消；
-3. Reviewer 是否能保证全新会话和只读工具；
+3. Reviewer 是否能保证全新会话和默认只读工具；运行时验证是否有实际工具/OS 边界；
 4. 本次属于“只换编排端”“只换执行端”还是“两端都换”。
 
 发现能力缺口时不要猜接口、伪造 session、伪造 Review 或降低目录安全。先查目标 Agent
@@ -92,15 +96,17 @@ Worker 和 Reviewer 可以使用同一 Agent 的不同会话，也可以使用�
 - 永久保留 job/task/acceptance/cwd/project_root/session 绑定、Job 临时授权、continue 不扩权、
   fresh read-only review、confirmed session 才可恢复、INCOMPLETE 语义、SQLite 原子状态、
   有界并发以及 stdout 仅承载 MCP 协议；
-- 编排规则保持轻量：主脑保留未决产品/架构/安全决策与最终验收；范围明确且可独立验证的
-  实现、排错、重构、测试、算法、迁移和数据/建模工作优先派发；只有真实决策点才回传；
-- 执行者负责必要验证；Reviewer 独立审查代码、逻辑和证据，不默认重复全部测试；
+- 编排规则保持轻量：主脑理解需求、拆任务，主脑按需补齐任务说明，是否编写文档、写哪些由任务决定；以执行者能准确理解、独立实施和验证为准，不设固定文档清单。
+  全部编码交执行者，再用全新会话独立审核，主脑只交接不验收；训练部署、程序建模、
+  数学物理推理、专家问答和直接 GUI 操作由主脑自行完成，含所需辅助代码；
+- 执行者负责必要验证；Reviewer 默认独立审查代码、逻辑和证据，不重复全部测试；显式启用
+  运行时验证时才在固定快照中运行批准命令并添加测试；
 - 不写入密钥、账号、真实模型中转地址或本机私有绝对路径。
 
 验证要求：
 1. 先让 Fake Runner 的现有回归全部通过，再增加目标 SDK/CLI 的适配测试；
-2. 覆盖启动/确认/resume session、fresh review、只读限制、cwd/project_root 越权、job 串线、
-   超时取消、协议错误、并发与多进程状态；
+2. 覆盖启动/确认/resume session、fresh review、默认只读与验证快照边界、cwd/project_root
+   越权、job 串线、后台/等待/跨进程取消、有界返修与预算、协议错误、并发与多进程状态；
 3. 在临时项目跑一次真实 execute → get_job_status → continue → review 链路；
 4. 同步 README、安装说明、环境变量、包名和新的编排 Skill；执行隐私扫描；
 5. 若目标端没有某项能力，测试必须证明降级会明确报错，而不是静默成功。

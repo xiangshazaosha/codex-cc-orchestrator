@@ -68,6 +68,18 @@ CREATE TABLE IF NOT EXISTS invocations (
     usage_json TEXT
 );
 CREATE INDEX IF NOT EXISTS invocations_job ON invocations(job_id, started_at);
+CREATE TABLE IF NOT EXISTS cancel_requests (
+    job_id          TEXT PRIMARY KEY,
+    request_id      TEXT NOT NULL,
+    stage           TEXT NOT NULL,
+    requested_at    REAL NOT NULL,
+    requested_by    TEXT,
+    owner_id        TEXT,
+    state           TEXT NOT NULL,
+    acknowledged_at REAL,
+    acknowledged_by TEXT,
+    result_json     TEXT
+);
 """
 
 # Additive, backward-compatible migrations for databases created by an older
@@ -87,6 +99,17 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("review_session_confirmed", "ALTER TABLE jobs ADD COLUMN review_session_confirmed INTEGER NOT NULL DEFAULT 0;"),
     ("execution_error_json", "ALTER TABLE jobs ADD COLUMN execution_error_json TEXT;"),
     ("review_error_json", "ALTER TABLE jobs ADD COLUMN review_error_json TEXT;"),
+    ("revision", "ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;"),
+    ("activity_json", "ALTER TABLE jobs ADD COLUMN activity_json TEXT;"),
+    ("workflow_json", "ALTER TABLE jobs ADD COLUMN workflow_json TEXT;"),
+    ("verification_json", "ALTER TABLE jobs ADD COLUMN verification_json TEXT;"),
+    ("execution_meta_json", "ALTER TABLE jobs ADD COLUMN execution_meta_json TEXT;"),
+    ("review_meta_json", "ALTER TABLE jobs ADD COLUMN review_meta_json TEXT;"),
+    ("stage_deadline_at", "ALTER TABLE jobs ADD COLUMN stage_deadline_at REAL;"),
+    ("soft_deadline_at", "ALTER TABLE jobs ADD COLUMN soft_deadline_at REAL;"),
+    ("budget_exhausted", "ALTER TABLE jobs ADD COLUMN budget_exhausted INTEGER NOT NULL DEFAULT 0;"),
+    ("soft_budget_exceeded", "ALTER TABLE jobs ADD COLUMN soft_budget_exceeded INTEGER NOT NULL DEFAULT 0;"),
+    ("active_stage", "ALTER TABLE jobs ADD COLUMN active_stage TEXT;"),
 )
 
 
@@ -212,11 +235,18 @@ class SessionStore:
         # zip against a hardcoded tuple would truncate at the shortest side).
         d = dict(row)
         d["acceptance"] = json.loads(d.pop("acceptance_json"))
-        for field in ("execution_error_json", "review_error_json", "execution_result_json", "review_result_json"):
+        for field in (
+            "execution_error_json", "review_error_json", "execution_result_json",
+            "review_result_json", "activity_json", "workflow_json",
+            "verification_json", "execution_meta_json", "review_meta_json",
+        ):
             raw = d.pop(field, None)
             d[field.removesuffix("_json")] = json.loads(raw) if raw else None
         d["execution_session_confirmed"] = bool(d.get("execution_session_confirmed"))
         d["review_session_confirmed"] = bool(d.get("review_session_confirmed"))
+        d["budget_exhausted"] = bool(d.get("budget_exhausted"))
+        d["soft_budget_exceeded"] = bool(d.get("soft_budget_exceeded"))
+        d["revision"] = int(d.get("revision") or 0)
         return d
 
     # -- operations ----------------------------------------------------------
@@ -234,14 +264,20 @@ class SessionStore:
         execution_session_id: str | None = None,
         review_session_id: str | None = None,
         owner_id: str | None = None,
+        workflow: dict[str, Any] | None = None,
+        soft_deadline_at: float | None = None,
+        active_stage: str | None = None,
     ) -> dict[str, Any]:
         """Insert a new job. Raises MCPError(STATE_STORE_ERROR) on duplicate job_id.
 
         ``project_root`` is the resolved job-scoped authorization root supplied by
         the caller; ``None`` means the legacy ALLOWED_PROJECT_ROOTS basis. It is
         persisted for the life of the job and is intentionally not updatable.
+        ``workflow`` is compact deterministic bookkeeping (budgets/repair), never
+        a transcript.
         """
         now = self._now()
+        activity = json.dumps({"phase": "queued", "last_event_at": now})
 
         def _do() -> dict[str, Any]:
             conn = self.conn
@@ -254,12 +290,16 @@ class SessionStore:
                         execution_session_id, review_session_id,
                         execution_summary, review_summary,
                         execution_error_json, review_error_json,
-                        created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?);""",
+                        revision, activity_json, workflow_json, soft_deadline_at,
+                        active_stage, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL,
+                               1, ?, ?, ?, ?, ?, ?);""",
                     (
                         job_id, task, json.dumps(acceptance), cwd, project_root,
                         status, execution_status, review_status,
-                        execution_session_id, review_session_id, now, now,
+                        execution_session_id, review_session_id,
+                        activity, json.dumps(workflow) if workflow else None,
+                        soft_deadline_at, active_stage, now, now,
                     ),
                 )
                 conn.execute("UPDATE jobs SET owner_id = ? WHERE job_id = ?", (owner_id, job_id))
@@ -288,6 +328,12 @@ class SessionStore:
                 "review_session_confirmed": False,
                 "execution_summary": None, "review_summary": None,
                 "execution_error": None, "review_error": None,
+                "revision": 1, "activity": json.loads(activity),
+                "workflow": workflow, "verification": None,
+                "execution_meta": None, "review_meta": None,
+                "stage_deadline_at": None, "soft_deadline_at": soft_deadline_at,
+                "budget_exhausted": False, "soft_budget_exceeded": False,
+                "active_stage": active_stage,
                 "created_at": now, "updated_at": now,
             }
 
@@ -318,6 +364,10 @@ class SessionStore:
             "execution_summary", "review_summary",
             "execution_error_json", "review_error_json",
             "execution_result_json", "review_result_json",
+            "activity_json", "workflow_json", "verification_json",
+            "execution_meta_json", "review_meta_json",
+            "stage_deadline_at", "soft_deadline_at",
+            "budget_exhausted", "soft_budget_exceeded", "active_stage",
         }
         bad = set(fields) - allowed
         if bad:
@@ -331,7 +381,7 @@ class SessionStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 conn.execute(
-                    f"UPDATE jobs SET {cols}, updated_at = ? WHERE job_id = ?;",
+                    f"UPDATE jobs SET {cols}, revision = revision + 1, updated_at = ? WHERE job_id = ?;",
                     params,
                 )
                 conn.execute("COMMIT;")
@@ -372,7 +422,8 @@ class SessionStore:
                 conn.execute("BEGIN IMMEDIATE;")
                 cur = conn.execute(
                     f"""UPDATE jobs
-                        SET status = ?, updated_at = ?, owner_id = COALESCE(?, owner_id)
+                        SET status = ?, updated_at = ?, revision = revision + 1,
+                            owner_id = COALESCE(?, owner_id)
                         WHERE job_id = ? AND status IN ({placeholders});""",
                     (to_status, now, owner_id, job_id, *expected),
                 )
@@ -418,7 +469,8 @@ class SessionStore:
                         "session_id": row[f"{stage}_session_id"],
                         "session_confirmed": bool(row[f"{stage}_session_confirmed"])}})
                     conn.execute(f"UPDATE jobs SET status=?, {stage}_status='INCOMPLETE', "
-                        f"{stage}_error_json=?, {stage}_result_json=NULL, updated_at=? WHERE job_id=?",
+                        f"{stage}_error_json=?, {stage}_result_json=NULL, active_stage=NULL, "
+                        f"revision=revision+1, updated_at=? WHERE job_id=?",
                         (stage.upper() + "_INCOMPLETE", error, self._now(), job_id))
                 conn.execute("COMMIT;")
             except BaseException:
@@ -458,6 +510,221 @@ class SessionStore:
     async def get_usage(self, job_id: str):
         return aggregate_usage(await self.get_invocations(job_id))
 
+    # -- compact observation / cancellation ---------------------------------
+
+    async def record_activity(
+        self,
+        job_id: str,
+        activity: dict[str, Any],
+        *,
+        stage_deadline_at: float | None = None,
+        soft_deadline_at: float | None = None,
+        active_stage: str | None = None,
+    ) -> None:
+        """Persist only compact, structured SDK activity (never transcript text)."""
+        fields: dict[str, Any] = {"activity_json": json.dumps(activity)}
+        if stage_deadline_at is not None:
+            fields["stage_deadline_at"] = stage_deadline_at
+        if soft_deadline_at is not None:
+            fields["soft_deadline_at"] = soft_deadline_at
+        if active_stage is not None:
+            fields["active_stage"] = active_stage
+        await self.update_fields(job_id, **fields)
+
+    async def get_cancel_request(self, job_id: str) -> dict[str, Any] | None:
+        def _do():
+            row = self.conn.execute(
+                "SELECT * FROM cancel_requests WHERE job_id=?;", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            raw = item.pop("result_json", None)
+            item["result"] = json.loads(raw) if raw else None
+            return item
+
+        async with self._lock:
+            return await self._thread(_do)
+
+    async def has_pending_cancel(self, job_id: str) -> bool:
+        def _do() -> bool:
+            row = self.conn.execute(
+                "SELECT 1 FROM cancel_requests WHERE job_id=? AND state='REQUESTED';",
+                (job_id,),
+            ).fetchone()
+            return row is not None
+
+        async with self._lock:
+            return await self._thread(_do)
+
+    async def request_cancel(
+        self, job_id: str, stage: str, request_id: str, requested_by: str | None,
+        owner_id: str | None,
+    ) -> dict[str, Any]:
+        """Idempotently record a cancellation request; the owner performs it.
+
+        The request never changes job status. A previously acknowledged record
+        for the same job is replaced by a fresh request if the job is active
+        again, so stale acknowledgement can never be mistaken for a new stop.
+        """
+        now = self._now()
+
+        def _do() -> dict[str, Any]:
+            conn = self.conn
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM cancel_requests WHERE job_id=?;", (job_id,)
+                ).fetchone()
+                if row is not None and row["state"] == "REQUESTED":
+                    conn.execute("COMMIT;")
+                    return dict(row)
+                conn.execute(
+                    """INSERT INTO cancel_requests
+                       (job_id, request_id, stage, requested_at, requested_by,
+                        owner_id, state, acknowledged_at, acknowledged_by, result_json)
+                       VALUES (?, ?, ?, ?, ?, ?, 'REQUESTED', NULL, NULL, NULL)
+                       ON CONFLICT(job_id) DO UPDATE SET
+                         request_id=excluded.request_id, stage=excluded.stage,
+                         requested_at=excluded.requested_at,
+                         requested_by=excluded.requested_by,
+                         owner_id=excluded.owner_id, state='REQUESTED',
+                         acknowledged_at=NULL, acknowledged_by=NULL, result_json=NULL;""",
+                    (job_id, request_id, stage, now, requested_by, owner_id),
+                )
+                conn.execute(
+                    "UPDATE jobs SET revision=revision+1, updated_at=? WHERE job_id=?;",
+                    (now, job_id),
+                )
+                conn.execute("COMMIT;")
+                return {
+                    "job_id": job_id, "request_id": request_id, "stage": stage,
+                    "requested_at": now, "requested_by": requested_by,
+                    "owner_id": owner_id, "state": "REQUESTED",
+                    "acknowledged_at": None, "acknowledged_by": None,
+                    "result": None,
+                }
+            except Exception as exc:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise MCPError(STATE_STORE_ERROR, f"request_cancel failed: {exc}") from exc
+
+        async with self._lock:
+            return await self._thread(_do)
+
+    async def pending_cancellations(self, owner_id: str) -> list[dict[str, Any]]:
+        """Requests that belong to this process and still have active work.
+
+        A terminal job status can still carry a RUNNING combined workflow (for
+        example COMPLETED after repair, before the fresh review); cancellation
+        must reach that owner too.
+        """
+        def _do():
+            rows = self.conn.execute(
+                """SELECT c.*, j.status AS job_status, j.owner_id AS job_owner,
+                          j.active_stage AS active_stage, j.revision AS revision,
+                          j.workflow_json AS workflow_json
+                   FROM cancel_requests c JOIN jobs j ON j.job_id=c.job_id
+                   WHERE c.state='REQUESTED' AND j.owner_id=?;""",
+                (owner_id,),
+            ).fetchall()
+            result = []
+            active_statuses = {
+                "QUEUED", "EXECUTING", "RESUMING_EXECUTION", "REVIEWING", "REPAIRING",
+            }
+            for row in rows:
+                item = dict(row)
+                raw_workflow = item.pop("workflow_json", None)
+                try:
+                    workflow = json.loads(raw_workflow) if raw_workflow else {}
+                except (TypeError, ValueError):
+                    workflow = {}
+                if item["job_status"] not in active_statuses and workflow.get("workflow_status") != "RUNNING":
+                    continue
+                raw = item.pop("result_json", None)
+                item["result"] = json.loads(raw) if raw else None
+                item["workflow"] = workflow
+                result.append(item)
+            return result
+
+        async with self._lock:
+            return await self._thread(_do)
+
+    async def acknowledge_cancel(
+        self, job_id: str, request_id: str, acknowledged_by: str,
+        result: dict[str, Any],
+    ) -> bool:
+        """CAS REQUESTED -> ACKNOWLEDGED. Only the worker that cleaned up acks."""
+        now = self._now()
+
+        def _do() -> bool:
+            conn = self.conn
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.execute(
+                    """UPDATE cancel_requests
+                       SET state='ACKNOWLEDGED', acknowledged_at=?, acknowledged_by=?,
+                           result_json=?
+                       WHERE job_id=? AND request_id=? AND state='REQUESTED';""",
+                    (now, acknowledged_by, json.dumps(result), job_id, request_id),
+                )
+                if cur.rowcount == 1:
+                    conn.execute(
+                        "UPDATE jobs SET revision=revision+1, updated_at=? WHERE job_id=?;",
+                        (now, job_id),
+                    )
+                conn.execute("COMMIT;")
+                return cur.rowcount == 1
+            except Exception as exc:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise MCPError(STATE_STORE_ERROR, f"acknowledge_cancel failed: {exc}") from exc
+
+        async with self._lock:
+            return await self._thread(_do)
+
+    async def acknowledge_owner_cancels(self, owner_id: str, result: dict[str, Any]) -> int:
+        """On clean shutdown, acknowledge this owner's requests after cleanup."""
+        now = self._now()
+
+        def _do() -> int:
+            conn = self.conn
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                requested = [
+                    row["job_id"] for row in conn.execute(
+                        "SELECT job_id FROM cancel_requests "
+                        "WHERE state='REQUESTED' AND owner_id=?;",
+                        (owner_id,),
+                    ).fetchall()
+                ]
+                cur = conn.execute(
+                    """UPDATE cancel_requests SET state='ACKNOWLEDGED',
+                       acknowledged_at=?, acknowledged_by=?, result_json=?
+                       WHERE state='REQUESTED' AND owner_id=?""",
+                    (now, owner_id, json.dumps(result), owner_id),
+                )
+                for job_id in requested:
+                    conn.execute(
+                        "UPDATE jobs SET revision=revision+1, updated_at=? WHERE job_id=?;",
+                        (now, job_id),
+                    )
+                conn.execute("COMMIT;")
+                return cur.rowcount
+            except Exception as exc:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise MCPError(STATE_STORE_ERROR, f"acknowledge_owner_cancels failed: {exc}") from exc
+
+        async with self._lock:
+            return await self._thread(_do)
+
     async def reconcile(self, is_dead, *, owner_id: str | None = None) -> None:
         """Atomically interrupt only owners proven gone (or our shutdown owner).
 
@@ -480,10 +747,76 @@ class SessionStore:
                         "message": "MCP execution owner stopped; task did not complete",
                         "retryable": False, "details": {"stage": stage}})
                     conn.execute(f"UPDATE jobs SET status=?, {stage}_status='INCOMPLETE', "
-                        f"{stage}_error_json=?, {stage}_result_json=NULL, updated_at=? WHERE job_id=?",
+                        f"{stage}_error_json=?, {stage}_result_json=NULL, active_stage=NULL, "
+                        f"revision=revision+1, updated_at=? WHERE job_id=?",
                         (stage.upper() + "_INCOMPLETE", error, now, row["job_id"]))
                     conn.execute("UPDATE invocations SET status='INCOMPLETE', finished_at=? "
                         "WHERE job_id=? AND owner_id=? AND status='RUNNING'", (now, row["job_id"], owner))
+                    # A pending cancellation for a proven-dead owner can be
+                    # resolved safely only after the job is terminal. The record
+                    # says it was recovery, not the dead owner, that resolved it.
+                    conn.execute(
+                        "UPDATE cancel_requests SET state='ACKNOWLEDGED', acknowledged_at=?, "
+                        "acknowledged_by='recovery', result_json=? "
+                        "WHERE job_id=? AND state='REQUESTED' AND owner_id=?",
+                        (now, json.dumps({"reason": "owner_stopped", "resolved_by": "recovery",
+                                          "job_status": stage.upper() + "_INCOMPLETE"}),
+                         row["job_id"], owner),
+                    )
+                # A combined workflow on a proven-dead owner can never finish;
+                # record that honestly instead of leaving waiters non-terminal.
+                workflows = conn.execute(
+                    "SELECT job_id, status, review_status, workflow_json, owner_id FROM jobs "
+                    "WHERE workflow_json IS NOT NULL;"
+                ).fetchall()
+                for row in workflows:
+                    owner = row["owner_id"]
+                    if not owner or not (owner == owner_id or is_dead(owner)):
+                        continue
+                    try:
+                        workflow = json.loads(row["workflow_json"])
+                    except (TypeError, ValueError):
+                        continue
+                    if workflow.get("workflow_status") != "RUNNING":
+                        continue
+                    workflow["workflow_status"] = "DONE"
+                    workflow.setdefault("repair_stop_reason", "owner_stopped")
+                    if (
+                        row["status"] == "COMPLETED"
+                        and workflow.get("review_requested")
+                        and row["review_status"] != "PASS"
+                    ):
+                        # Execution completed but the requested review never
+                        # produced a PASS; do not leave a false COMPLETED job.
+                        error = json.dumps({
+                            "code": OWNER_LOST,
+                            "message": "review did not start before its MCP owner stopped",
+                            "retryable": False,
+                            "details": {"stage": "review"},
+                        })
+                        conn.execute(
+                            "UPDATE jobs SET status='REVIEW_INCOMPLETE', review_status='INCOMPLETE', "
+                            "review_error_json=?, active_stage=NULL, workflow_json=?, "
+                            "revision=revision+1, updated_at=? WHERE job_id=?;",
+                            (error, json.dumps(workflow), now, row["job_id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE jobs SET workflow_json=?, revision=revision+1, updated_at=? "
+                            "WHERE job_id=?;",
+                            (json.dumps(workflow), now, row["job_id"]),
+                        )
+                    # No active worker can remain for this proven-dead owner;
+                    # resolve a pending cancellation only after the workflow
+                    # bookkeeping has become terminal.
+                    conn.execute(
+                        "UPDATE cancel_requests SET state='ACKNOWLEDGED', acknowledged_at=?, "
+                        "acknowledged_by='recovery', result_json=? "
+                        "WHERE job_id=? AND state='REQUESTED' AND owner_id=?;",
+                        (now, json.dumps({"reason": "owner_stopped", "resolved_by": "recovery",
+                                          "workflow_finalized": True, "stopped": True}),
+                         row["job_id"], owner),
+                    )
                 conn.execute("COMMIT;")
             except BaseException:
                 conn.execute("ROLLBACK;")
@@ -504,8 +837,8 @@ class SessionStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 cur = conn.execute(
-                    f"""UPDATE jobs SET {confirmed_field} = 1, updated_at = ?
-                        WHERE job_id = ? AND {id_field} = ?;""",
+                    f"""UPDATE jobs SET {confirmed_field} = 1, revision = revision + 1,
+                        updated_at = ? WHERE job_id = ? AND {id_field} = ?;""",
                     (now, job_id, session_id),
                 )
                 if cur.rowcount != 1:
@@ -533,6 +866,7 @@ class SessionStore:
         summary: str | None, *, execution_status: str | None = None,
         session_confirmed: bool | None = None, error: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         """Persist the execution stage outcome: session id, stage and job status, summary."""
         fields: dict[str, Any] = {
@@ -541,11 +875,14 @@ class SessionStore:
             "execution_summary": summary,
             "execution_error_json": json.dumps(error) if error else None,
             "execution_result_json": json.dumps(result) if result else None,
+            "active_stage": None,
         }
         if session_id:
             fields["execution_session_id"] = session_id
         if session_confirmed is not None:
             fields["execution_session_confirmed"] = int(session_confirmed)
+        if meta is not None:
+            fields["execution_meta_json"] = json.dumps(meta)
         await self.update_fields(job_id, **fields)
 
     async def set_review_session(
@@ -553,6 +890,8 @@ class SessionStore:
         review_status: str | None = None, *, session_confirmed: bool | None = None,
         error: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
+        meta: dict[str, Any] | None = None,
+        verification: dict[str, Any] | None = None,
     ) -> None:
         """Persist the review stage outcome.
 
@@ -565,9 +904,14 @@ class SessionStore:
             "review_summary": summary,
             "review_error_json": json.dumps(error) if error else None,
             "review_result_json": json.dumps(result) if result else None,
+            "active_stage": None,
         }
         if session_id:
             fields["review_session_id"] = session_id
         if session_confirmed is not None:
             fields["review_session_confirmed"] = int(session_confirmed)
+        if meta is not None:
+            fields["review_meta_json"] = json.dumps(meta)
+        if verification is not None:
+            fields["verification_json"] = json.dumps(verification)
         await self.update_fields(job_id, **fields)

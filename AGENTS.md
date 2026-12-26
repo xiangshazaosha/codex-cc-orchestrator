@@ -8,6 +8,16 @@ delegate already-scoped coding tasks to Claude Code through the Claude Agent SDK
 Read `docs/CODEX_CLAUDE_AGENT_MCP_SPEC.md`
 before making architectural changes.
 
+## Orchestration
+
+Follow `skills/codex-sol-claude-orchestrator/SKILL.md`. Codex owns requirements,
+decomposition, public contracts, dependency decisions and task context;
+it names one integration owner for parallel work.
+Claude Code owns all software coding, validation and integration, followed by one
+fresh independent Claude review of the final integrated result. Codex only hands
+off results; it does not accept, retest or take over coding. The skill defines
+Codex-owned non-software tasks, task preparation and minimal feasibility experiments.
+
 ## Non-negotiable architecture
 
 - Codex is the intelligent orchestrator.
@@ -19,11 +29,18 @@ before making architectural changes.
   to the same `job_id`; reject review/resume mismatches.
 - Execution and review are different Claude sessions.
 - A reviewer must not resume the execution session.
-- A reviewer must not modify the project under review (read-only by default).
+- A reviewer must not modify the official project. Default review is read-only.
+  Runtime tests/additions are allowed only in an opted-in pinned verification
+  snapshot with caller-approved commands; copying a directory plus a prompt is
+  not an isolation boundary. Strict OS isolation fails closed when unavailable.
 - A failed review may be sent back to the original execution session via resume.
+  Automatic repair is explicit opt-in (`repair_rounds`) and bounded; never add
+  calls beyond the caller's configured budget.
 - `review=true` with empty acceptance criteria is an input error.
 - `review=false` must never trigger a hidden review call.
 - Do not silently add Claude calls that the caller did not request.
+- Wait timeout/silence is not cancellation. Cancellation is authorized per job and
+  carried out by the owning process only after it has stopped and cleaned up work.
 
 ## STDIO transport
 
@@ -67,21 +84,31 @@ before making architectural changes.
 - Use Agent SDK JSON Schema structured output and validate the returned payload.
 - Execution: read/search/edit/bash tools allowed; it owns necessary validation.
   For unclear Bugs it reproduces before editing and retests the same condition;
-  a reliable failing test or clear error evidence already counts. Review stays
-  Read/Grep/Glob-only and names missing targeted evidence instead of running it.
+  a reliable failing test or clear error evidence already counts.
+- Default review stays Read/Grep/Glob-only and names missing targeted evidence.
+  Opt-in verification review uses an SDK PreToolUse policy: no Bash, writes only
+  in declared snapshot test paths, and an in-process approved-command tool. Use
+  SDK-reported model/provider metadata only; unknown stays null, never probe.
 
 ## API behavior
 
 Core tools: `execute_task`, `review_task`, `continue_task`, `run_job`,
-`run_jobs`, and `get_job_status`, plus `ping` for liveness. Keep inputs and outputs structured
-(Pydantic models). Do not return full transcripts to Codex.
+`run_jobs`, `get_job_status`, `wait_job`, `cancel_job`, plus `ping` for liveness.
+Keep inputs and outputs structured (Pydantic models). Do not return full
+transcripts to Codex. `wait_job` is a bounded DB-only wait with a revision cursor;
+`cancel_job` records a request and reports `stopped` only after owner
+acknowledgement.
 
 ## Review behavior
 
 Reviewer instructions require independent inspection. Reviewer result is one of
 `PASS` / `FAIL` / `FAILED`. On `FAIL`, return unmet criteria and concrete
-evidence. Review checks code/logic and reported validation without repairing or
-running tests; insufficient evidence is a concrete FAIL for CC-1 to address.
+evidence. Default review inspects code/logic and reported validation without
+repairing or running tests. With explicit `verification`, a fresh reviewer may
+add declared test paths and run only caller-approved commands against a pinned
+snapshot via SDK tool policy; the official tree is integrity-checked and any
+change invalidates the review. `strict` OS isolation fails closed when no OS
+mechanism is available.
 
 ## State
 
@@ -94,7 +121,11 @@ access must tolerate multiple processes: WAL, `busy_timeout`, `BEGIN IMMEDIATE`,
 Client cancellation must leave the affected stage as `INCOMPLETE`, persist the
 aggregate `EXECUTION_INCOMPLETE` or `REVIEW_INCOMPLETE`, and attach a structured
 `CANCELLED` error. A preallocated session becomes resumable only after the SDK
-stream confirms the same session id.
+stream confirms the same session id. Persist compact activity (`revision`,
+`activity_json`), deadlines/budget flags, workflow/repair bookkeeping,
+verification metadata and owner-handled cancel requests; never persist full
+transcripts. A pending cancel request blocks overlapping replacement work until
+the owner acknowledges cleanup.
 
 ## Concurrency
 
@@ -103,6 +134,8 @@ stream confirms the same session id.
 - Queue excess jobs rather than starting nested MCP servers.
 - Do not attempt semantic file-conflict resolution in v1.
 - Upstream Codex must not parallelize overlapping write tasks.
+- Background tasks are tracked and cancellation stops only this owner's job task,
+  never a shared server or another process.
 
 ## Security
 
@@ -121,7 +154,10 @@ stream confirms the same session id.
   review-only new job may establish a root.
 - Reject directory traversal or unauthorized roots.
 - Do not log API keys, auth headers, or secret environment variables.
-- Reviewer must not receive write/edit capability by default.
+- Reviewer must not receive write/edit capability by default. Verification mode
+  confines writes to declared snapshot test paths, exposes no Bash, runs only
+  caller-approved argv with a sanitized environment, and never inherits provider
+  credentials into verification commands.
 - A single task failure must never terminate the MCP server.
 
 ## Testing
@@ -131,8 +167,11 @@ Do not rely only on live Claude calls. `ClaudeRunner` is an ABC with a
 acceptance when review is requested, per-process concurrency limits,
 success/failure/blocked transitions, review pass/fail, resume lookup, invalid
 cwd, multiple jobs, service staying alive after a worker failure, stdout
-protocol cleanliness, and two independent MCP server processes using the same
-local metadata store safely.
+protocol cleanliness, two independent MCP server processes using the same local
+metadata store safely, background stage lifecycles, wait timeout not cancelling,
+cross-process owner cancellation, bounded repair call counts, budget cutoffs,
+model/effort passthrough, verification tool policy/snapshot integrity and
+strict-mode fail-closed behavior.
 
 ## Scope control
 
@@ -146,6 +185,10 @@ Prefer the smallest implementation that satisfies the spec.
 
 ## Before declaring completion
 
+For runtime changes, the Claude executor owns the checks below and the fresh
+Claude reviewer assesses the evidence. Codex relays their results without
+acceptance. Documentation-only changes do not require the runtime test suite.
+
 - Run the full test suite (`uv run python -m pytest`).
 - Verify one started STDIO server accepts multiple sequential tool calls without
   restarting (`tests/test_stdio.py`).
@@ -153,6 +196,11 @@ Prefer the smallest implementation that satisfies the spec.
 - Verify logs go to stderr.
 - Verify `review=true` without acceptance fails before any Claude call.
 - Verify review uses a session different from execution.
+- Verify `review=false` produces no review call and repair requires explicit opt-in.
 - Verify `continue_task` resumes the original execution session.
+- Verify wait timeout does not cancel; cancellation is owner-handled and acked
+  only after cleanup; cross-process requests work without killing the server.
+- Verify verification reviews run approved commands only in the snapshot and
+  fail closed on unsupported isolation or integrity changes.
 - Verify two separately launched MCP server processes can coexist without
   corrupting state (`tests/test_multi_process_store.py`).

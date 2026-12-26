@@ -5,7 +5,7 @@
 ### 可迁移的 Agent 分层协作编排器
 
 让擅长决策的 Agent 做主脑，让适合执行的 Agent 完成实质工作，再由独立会话审查、
-主脑最终验收。
+主脑仅做普通交接，不做最终验收。
 
 点将台提供一套 **MCP 执行服务 + 编排规则**，用于在不同 Agent 之间派发任务、执行与
 续跑、独立审查、结果压缩和用量记录。
@@ -22,25 +22,27 @@
 
 ### 职责分工
 
-主脑按需补齐任务说明，是否编写文档、写哪些由任务决定；以执行者能准确理解、独立实施和验证为准，不设固定文档清单。
-
-- **主脑 Agent**：明确目标、处理关键决策、派发任务、最终验收。
+- **主脑 Agent**：理解需求、拆分任务；主脑按需补齐任务说明，是否编写文档、写哪些由任务决定；以执行者能准确理解、独立实施和验证为准，不设固定文档清单。 接收结果后只交接，不验收。
 - **执行 Agent**：调查、实现、排错并运行必要验证。
 - **独立 Reviewer**：在全新只读会话中审核代码、逻辑和证据。
 - **MCP**：负责调度、权限、会话、状态与结果边界，不自行拆任务或判断路由。
 
 ## 功能与用途
 
-**当前版本 0.4.1（许可修订，功能同 v0.4.0）**：[方案与边界](docs/V0.4.md)。逐次用量记录（不含价格）、
-确定性结果压缩和 `execute_task(background=true)` 后台提交；核心分工不变。
+**当前工作树（未发布；许可版本 0.4.1）**：在 v0.4 基础上增加低 token 编排能力：
+后台执行/续跑/审核/组合流程、紧凑 `wait_job` 游标、owner 处理的跨进程取消、显式有界
+返修、硬/软预算、model/effort 透传与请求/报告元数据，以及 opt-in 固定快照运行时审核。
+历史边界见 [V0.4](docs/V0.4.md)；当前接口以 [实现规范](docs/CODEX_CLAUDE_AGENT_MCP_SPEC.md) 为准。
 
-- **能力分工**：高判断任务留给主脑，明确且可验证的工作包交给执行 Agent。
-- **工程执行**：覆盖功能实现、Bug 根因排查、重构、测试、算法、迁移和建模工作。
-- **连续会话**：保存并确认 execution session，可带反馈恢复原执行上下文。
-- **独立审查**：Reviewer 使用全新只读会话，不修改代码、不混入执行会话。
-- **批量编排**：支持独立 Job 的有界并发和确定性 execute → review 流程。
+- **能力分工**：Codex 自做模型训练部署、程序建模、复杂数学/物理推理、专家问答及直接 GUI 操作（含所需辅助代码）；负责需求、拆分、公共契约、整合负责人及按需任务说明。独立软件开发交给 CC。
+- **工程执行**：全部编码（含小修改）由 CC 实现、验证和整合，再开全新 CC 会话审核最终整合结果。见 [编排规则](skills/codex-sol-claude-orchestrator/SKILL.md)。
+- **连续会话**：保存并确认 execution session，可带反馈恢复原执行上下文；审核始终新会话。
+- **独立审查**：默认全新只读会话。需要运行时验证时显式提供固定快照、批准命令和可写测试路径；审核者不能改正式实现，没有实际边界时明确 unsupported。
+- **有界返修**：`repair_rounds` 显式启用 execute → fresh review → 原 session 返修 → fresh review，调用数受上限和预算约束。
+- **后台与观察**：所有阶段及组合流程可后台运行；`wait_job` 只查询 SQLite 的变化游标/状态/活动，不用 LLM 心跳，等待超时不取消任务。
+- **取消与恢复**：`cancel_job` 只记录请求，由持有任务的进程停止和清理，确认后才报告 stopped；不会杀共享服务。
+- **批量编排**：支持独立 Job 的有界并发，平行任务需公共契约、互不重叠写入和一个整合负责人。
 - **临时授权**：项目权限绑定单个 Job；续跑和审查不能切换或扩大目录。
-- **可靠恢复**：SQLite 保存状态；超时或结果丢失后可查询并安全决定续跑。
 - **可迁移架构**：保留工作流核心，按目标 Agent 能力更换客户端规则或 Runner。
 
 当前开箱即用的实现：
@@ -58,12 +60,14 @@ Codex（主脑 / MCP Client）
 
 | 工具 | 用途 |
 | --- | --- |
-| `execute_task` | 默认同步；`background=true` 提交后立即返回，由 `get_job_status` 查结果；不自动 Review。 |
-| `review_task` | 用全新只读会话按 acceptance 独立判定 PASS/FAIL。 |
-| `continue_task` | 把反馈送回原 execution session 继续修复。 |
-| `run_job` | 按要求执行 execute → 可选 review。 |
-| `run_jobs` | 有界并发运行多个互相独立的 Job。 |
-| `get_job_status` | 查询持久化状态，用于超时或结果丢失后的恢复。 |
+| `execute_task` | 默认同步；`background=true` 提交后立即返回；不自动 Review。 |
+| `review_task` | 全新会话按 acceptance 判定 PASS/FAIL；默认只读，可选 `verification` 固定快照。 |
+| `continue_task` | 把反馈送回原 execution session 继续修复；可后台。 |
+| `run_job` | execute → 可选 review → 显式 `repair_rounds` 有界返修；可设硬/软预算。 |
+| `run_jobs` | 有界并发运行多个互相独立的 Job；可后台。 |
+| `get_job_status` | 查询持久化状态、元数据、预算、取消和紧凑结果；不调用 CC。 |
+| `wait_job` | 有界等待 revision 游标/状态/活动变化；超时不取消任务。 |
+| `cancel_job` | 请求持有任务的进程取消；只在清理确认后返回 `stopped=true`。 |
 | `ping` | 检查 Server、SDK、CLI 与缓冲配置；不调用执行 Agent。 |
 
 Server 在启动执行或审查前分配 UUID，只有执行端回报相同 session 后才允许续跑。
@@ -91,8 +95,14 @@ Server 在启动执行或审查前分配 UUID，只有执行端回报相同 sess
 - MCP 不生成验收标准、不拆任务，也不自行决定是否 Review。
 - 执行者负责与风险相称的验证；Bug 触发或根因不清时先复现并按同一条件复验，
   已有可靠失败测试或明确错误证据时不强制造复现。
-- Reviewer 仅使用 Read/Grep/Glob，检查代码、逻辑和执行证据；证据不足时指出执行者
-  需要补充的针对性验证。
+- Reviewer 默认仅使用 Read/Grep/Glob，检查代码、逻辑和执行证据；证据不足时指出执行者
+  需要补充的针对性验证。风险规则只保留一条：涉及权限/资金、不可逆数据或生产发布时，
+  在现有审核中补关键失败与回滚验证，不增加固定审计层。
+- `repair_rounds>0` 才自动返修，且必须 `review=true`；调用数不超过
+  `1 次执行 + 1 次审核 + repair_rounds × (1 次续跑 + 1 次审核)`。
+- `verification` 是显式运行时验证：固定快照、批准命令、声明可写测试路径；审核者不能修改
+  正式实现。`tool` 模式由 SDK 工具策略 + MCP 命令执行器强制；`strict` 模式要求 OS 沙箱，
+  当前 Windows 无严格模式，会返回 `VERIFICATION_UNSUPPORTED`，不把只读检查说成运行时验证。
 
 ## 快速安装
 
@@ -166,6 +176,11 @@ ALLOWED_PROJECT_ROOTS = 'D:\projects'
 | `ALLOWED_MODELS`               | *(empty = allow any)*           | Comma-separated allowed model overrides.            |
 | `CLAUDE_CLI_PATH`              | *(bundled)*                     | Path to the Claude Code CLI executable.             |
 | `CLAUDE_SDK_MAX_BUFFER_SIZE`   | `20971520` (20 MiB)             | Max bytes buffered per streamed SDK JSON line (default SDK limit is 1 MiB, which large tool_result payloads can exceed). |
+| `MCP_WAIT_MAX_SEC`             | `30`                            | Hard ceiling for `wait_job` / `cancel_job` waiting.  |
+| `VERIFICATION_DIR`             | `~/.codex-claude-agent-mcp/verification` | Local snapshot/evidence root for opt-in reviewer verification. |
+| `VERIFICATION_MAX_FILES`       | `20000`                         | Snapshot file cap; larger trees fail closed.         |
+| `VERIFICATION_OUTPUT_CHARS`    | `4000`                          | Tail returned per command stream; full logs stay local. |
+| `VERIFICATION_MAX_LOG_BYTES`   | `1000000`                       | Cap per saved command log.                           |
 | `CODEX_CLAUDE_AGENT_MCP_LOG_LEVEL`   | `INFO`                          | stderr log level.                                   |
 
 ### Concurrency caveat (spec §13.2)
@@ -193,6 +208,12 @@ limits still apply. A global cross-process limit is an explicit non-goal for v1.
   MCP processes from mutating the same job lifecycle at once.
 - A cancelled client request becomes stage `INCOMPLETE` with a persisted
   `CANCELLED` error instead of remaining in an active state.
+- `cancel_job` requests are persisted and handled by the owning MCP process; a
+  request is acknowledged only after the stage stops and cleanup is recorded.
+  Wait timeouts never cancel work.
+- A background process owns its workflows only for its lifetime. After a proven
+  owner death, startup recovery marks active work INCOMPLETE and finalizes its
+  running workflow bookkeeping; it does not silently restart CC.
 - Claude session subprocesses are separate from MCP server processes and do not
   count toward "MCP server" count.
 
@@ -202,12 +223,13 @@ limits still apply. A global cross-process limit is an explicit non-goal for v1.
 src/codex_claude_agent_mcp/
 ├── __init__.py        # version + main() entrypoint
 ├── __main__.py        # `python -m codex_claude_agent_mcp`
-├── server.py          # FastMCP server, 7 tools, core logic
-├── config.py          # env config + cwd/model/timeout validation
+├── server.py          # FastMCP server, 9 tools, lifecycle/repair/cancel logic
+├── config.py          # env config + cwd/model/timeout/wait/verification validation
 ├── models.py          # Pydantic tool input/result models
 ├── scheduler.py       # per-process asyncio.Semaphore
-├── claude_runner.py   # ClaudeRunner ABC + RealClaudeRunner + FakeClaudeRunner
-├── session_store.py   # multi-process-safe SQLite store
+├── claude_runner.py   # ClaudeRunner ABC + Real/Fake runner; SDK activity events
+├── session_store.py   # multi-process-safe SQLite store + cancel requests
+├── verification.py    # pinned snapshot, PreToolUse policy, approved command runner
 ├── errors.py          # structured error codes + MCPError
 └── logging.py         # stderr logger with pid marker
 ```

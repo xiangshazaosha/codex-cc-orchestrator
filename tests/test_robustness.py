@@ -706,6 +706,10 @@ def test_ping_runtime_metadata(monkeypatch, tmp_path):
         assert meta.version  # server version
         assert meta.sdk_version == claude_agent_sdk.__version__
         assert meta.max_buffer_size == 1048576
+        assert meta.wait_max_sec == 30
+        assert meta.verification_tool_policy is True
+        # Strict OS isolation is platform-dependent; unknown/None is honest.
+        assert meta.verification_os_isolation is None or isinstance(meta.verification_os_isolation, str)
         # The bundled CLI ships with the SDK in this environment.
         assert meta.cli_path is not None and Path(meta.cli_path).is_file()
         assert meta.cli_version  # bundled CLI version is known without spawning

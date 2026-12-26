@@ -1,27 +1,11 @@
-# Capability boundaries
+# 分工边界
 
-Read only for critical bottlenecks, ineffective repairs, difficult algorithms/modeling, or visuals. These are routing cues, not a benchmark or guaranteed ceiling. Model aliases, provider bridges, and available tools must be verified separately. Do not change settings while routing.
-
-Codex prepares the task context as needed, deciding whether to write documents and which ones; aim for CC to understand, implement and validate independently, without a fixed document checklist.
-
-## Critical work and ineffective repairs
-
-Codex may derive and implement the smallest decisive bottleneck directly when concrete evidence indicates CC is a poor fit; no failed CC attempt is required. Useful signals are long-chain reasoning without a cheap oracle, tightly coupled state/concurrency/lifecycle invariants, contradictory cross-module evidence, or fine visual ambiguity that determines implementation. Ordinary unfamiliar code, difficulty, or an unknown root cause alone still fits bounded CC investigation.
-
-Keep CC-1 for a focused repair while evidence advances. Codex takes over the minimum root-cause/core fix when the same counterexample survives without causal progress, changes mask symptoms or create regressions, or a material decision/unsound approach emerges. Reuse CC's reproduction, hypotheses, attempts, and evidence paths; do not restart broad exploration or send a longer prompt. Delegate stable remainder.
-
-Codex-authored substantive fixes still get fresh CC-2 review where available. Codex runs a key check only when takeover risk or unresolved evidence requires it, not as routine test ownership. Disclose unestablished cause/correctness. Network latency, auth, tool denial, missing artifacts, and incomplete SDK finalization are transport/tool failures, not reasoning evidence.
-
-## Algorithms and modeling
-
-CC defaults include established algorithms, agreed-equation implementation, data preparation, fitting/evaluation against an agreed metric, tests, numerical experiments, and bounded diagnosis. For uncertain work, delegate a falsifiable result: counterexample, instability reproduction, fixed-data comparison, baseline, or prototype.
-
-Codex owns the objective, units/constraints, assumption validity, consequential tradeoffs, and unproved correctness claims; CC may propose/test alternatives and implements the settled design. Use an oracle when needed—small brute force, trusted reference, dimensional/invariant checks, held-out data, or measured error. Agreement between two CC sessions is not an oracle.
-
-## Visuals
-
-Model visual capability does not prove this MCP can pass an attachment: its task API is text, while CC can read accessible local files.
-
-- Delegate raw visual work only when CC can access the local artifact through a verified path; otherwise Codex supplies the accessible asset or a short necessary visual specification.
-- Codex resolves ambiguous/fine spatial interpretation, aesthetic choices, and final high-consequence visual judgment; CC can implement or process assets under those constraints.
-- Do not repeatedly probe capability or invent inaccessible image content. Codex browser/computer tools and permissions are not inherited.
+- 按主要交付目标分工，不按是否出现代码分工：训练/部署模型、科学建模、数学物理推导中的辅助脚本由 Codex 完成；独立交付的软件、服务、界面及其修改由 CC 实现并独立审核。
+- 混合项目由 Codex 明确模型假设、专业结论、需求和架构，将独立软件模块拆给 CC。Codex按需补齐任务说明，是否编写文档、写哪些由任务决定；以执行者能准确理解、独立实施和验证为准，不设固定文档清单。 不要求预先解决全部实现细节；不存在仓库时不安排仓库调查。
+- 只有关键可行性未知点才派 CC 做最小实验；回传测量结果、限制和证据，不转述全过程或堆叠原型文档。Codex 据证据调整必要设计后交 CC 实现。
+- 软件任务即使是算法难点、复杂并发或反复修复，也不转回 Codex 编码。Codex 可调整设计、拆分或报告阻塞，CC 继续实现和审核。
+- GUI 操作由 Codex 执行，不等于允许默认使用 computer-use；仍需无合适替代路径并取得明确同意。开发 GUI 软件属于 CC 编码。
+- CC 只能使用其可访问的工具与文件；Codex 的附件、登录状态及工具权限不会自动传递。只交接可访问路径或必要说明，不假定权限继承。
+- 编码任务的验证和审核均归 CC；Codex 转述结果及遗留问题，不做验收，也不把 CC 的结论表述为自己验证过。
+- 独立审核默认只读。需要运行时验证时，调用方必须显式提供固定快照、批准命令和可写测试路径；审核者不得改正式实现。没有实际工具/OS 边界时报告 unsupported/BLOCKED，不能把“复制目录 + 提示词”或只读证据检查说成独立运行时验证。
+- 风险只按一条规则补强：涉及权限/资金、不可逆数据变更或生产发布时，在现有审核中验证关键失败与回滚路径；不新增固定审计层，不因低风险判断扩张授权。

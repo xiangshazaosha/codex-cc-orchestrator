@@ -133,8 +133,11 @@ def test_background_stdio_ack_status_schema_and_shutdown(tmp_path):
         _initialize(proc)
         _write(proc, {'jsonrpc':'2.0','id':80,'method':'tools/list','params':{}})
         tools = {t['name']:t for t in _read_response(proc,80)['result']['tools']}
-        assert tools['execute_task']['inputSchema']['properties']['background']['default'] is False
-        assert 'background' not in tools['run_job']['inputSchema']['properties']
+        for name in ('execute_task', 'review_task', 'continue_task', 'run_job', 'run_jobs'):
+            props = tools[name]['inputSchema']['properties']
+            assert props['background']['default'] is False, name
+        assert 'verification' in tools['review_task']['inputSchema']['properties']
+        assert 'repair_rounds' in tools['run_job']['inputSchema']['properties']
         started=time.monotonic()
         result=_call(proc,81,'execute_task',{'job_id':'async-stdio','task':'t',
             'cwd':str(Path.cwd()),'background':True})['result']['structuredContent']
@@ -163,6 +166,34 @@ def test_background_stdio_final_result(tmp_path):
             if status['status']=='COMPLETED': break
         assert status['status']=='COMPLETED'
         assert status['execution_result']['validation']==['fake test passed']
+    finally:
+        proc.stdin.close(); proc.wait(timeout=10)
+
+
+def test_wait_and_owner_cancel_over_stdio(tmp_path):
+    proc = _launch(tmp_path, fake_mode='slow')
+    try:
+        _initialize(proc)
+        _call(proc, 85, 'execute_task', {'job_id': 'cancel-stdio', 'task': 't',
+            'cwd': str(Path.cwd()), 'background': True})
+        import time
+        for req in range(86, 100):
+            status = _call(proc, req, 'get_job_status', {'job_id': 'cancel-stdio',
+                'cwd': str(Path.cwd())})['result']['structuredContent']
+            if status['status'] == 'EXECUTING':
+                break
+            time.sleep(0.05)
+        waited = _call(proc, 101, 'wait_job', {'job_id': 'cancel-stdio',
+            'cwd': str(Path.cwd()), 'wait_sec': 0})['result']['structuredContent']
+        assert waited['found'] and not waited['terminal']
+        cancelled = _call(proc, 102, 'cancel_job', {'job_id': 'cancel-stdio',
+            'cwd': str(Path.cwd()), 'wait_sec': 8})['result']['structuredContent']
+        assert cancelled['acknowledged'] and cancelled['stopped']
+        final = _call(proc, 103, 'get_job_status', {'job_id': 'cancel-stdio',
+            'cwd': str(Path.cwd())})['result']['structuredContent']
+        assert final['status'] == 'EXECUTION_INCOMPLETE'
+        assert final['execution_error']['code'] == 'CANCELLED'
+        assert _call(proc, 104, 'ping', {})['result']['structuredContent']['ok'] is True
     finally:
         proc.stdin.close(); proc.wait(timeout=10)
 
@@ -339,11 +370,14 @@ def test_tool_schema_and_ping_metadata(tmp_path):
         _write(proc, {"jsonrpc": "2.0", "id": 70, "method": "tools/list", "params": {}})
         tools = _read_response(proc, 70)["result"]["tools"]
         by_name = {tool["name"]: tool for tool in tools}
-        assert len(by_name) == 7
+        assert len(by_name) == 9
         assert {"ping", "execute_task", "review_task", "continue_task",
-                "run_job", "run_jobs", "get_job_status"} == set(by_name)
+                "run_job", "run_jobs", "get_job_status", "wait_job",
+                "cancel_job"} == set(by_name)
         required = set(by_name["get_job_status"]["inputSchema"]["required"])
         assert {"job_id", "cwd"} <= required
+        assert {"job_id", "cwd"} <= set(by_name["wait_job"]["inputSchema"]["required"])
+        assert {"job_id", "cwd"} <= set(by_name["cancel_job"]["inputSchema"]["required"])
 
         ping = _call(proc, 71, "ping", {})["result"]["structuredContent"]
         assert ping["version"] == "0.4.1"

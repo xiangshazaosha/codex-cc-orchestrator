@@ -1,53 +1,34 @@
 ---
 name: codex-sol-claude-orchestrator
-description: Route non-trivial repository features, debugging, refactors, tests, algorithms, migrations, and data/model work between Codex and Claude Code (CC). Trigger before broad exploration; delegate concrete verifiable work while Codex keeps material decisions, critical reasoning bottlenecks, failed-repair takeover, and final acceptance. Not for discussion-only requests or tiny mechanical edits.
+description: 编码前、接手点将台 Job 或演练时使用。Codex 定需求与契约，Claude Code 实现、验证、整合并以新会话独立审核，Codex 只交接。
 ---
 
-# Codex / CC orchestration
+# 点将台编排
 
-CC means the Claude Code harness. Optimize useful offload and Codex context, not call count.
+**只演练**：只给下一步参数、调用上限和停止条件，不查状态、不调 MCP 或 CC、不写文件。需要样例才读[演练题](references/drills.md)。**只查进度**不授权续跑、审核或取消。
 
-## License boundary
+## 分工
 
-This skill's covered first-party material is noncommercial source-available under
-the bundled [LICENSE](LICENSE), version 2.0; retain [NOTICE](NOTICE). Commercial
-tool/skill use needs separate written authority unless the user is the relevant
-rightsholder. When distributing covered copies/adaptations or exposing them for
-network use, publish matching Corresponding Source under the same terms. Do not
-publish client repositories, secrets, sessions or independently generated output
-merely because this tool handled them. Third-party and valid older grants remain
-independent; do not claim this is OSI-approved open source.
+- **Codex 总领**：理解需求、明确范围与约束、拆分任务、决定依赖和公共契约（接口、数据含义、错误语义），指定一个整合负责人；Codex按需补齐任务说明，是否编写文档、写哪些由任务决定；以执行者能准确理解、独立实施和验证为准，不设固定文档清单。Codex 不常规验收编码。
+- **Claude Code（CC）编码**：Debug、新增/升级功能、重构及所有其他编码任务由 CC 调查、实现、测试和修复；难度、改动大小或返修失败不构成 Codex 接管编码的理由。CC 自行拆分内部步骤。
+- **Codex 自做**：AI 模型训练/部署、程序建模、复杂数学物理推理、专家级问答、直接 GUI 操作及所需辅助代码；纯讨论、规划和文档。混合任务只把真正独立的软件模块交 CC。边界不清见 [分工边界](references/capability-boundaries.md)。
+- GUI 优先 API、专用工具或脚本；仅无合适替代路径时考虑 computer-use，并先说明原因、取得用户明确同意。
 
-## Route once, early
+## 默认一单完成
 
-- Keep only discussion/planning, tiny understood mechanical edits, and work CC cannot access local.
-- Otherwise delegate one coherent package when scope, material constraints, and acceptance are clear enough for independent investigation. Unknown files, root cause, or difficulty do not disqualify it; “Codex can do it” is not a reason to keep it.
-- Codex resolves user intent and material product, public-contract, architecture, permission/safety, consistency, compatibility, irreversible-migration, and modeling-assumption decisions. CC makes reversible local choices and handles concrete investigation/implementation.
-- Do not explore the repository or solve the task merely to prepare delegation. If a decisive bottleneck clearly exceeds CC, Codex solves only that part and delegates the stable remainder; otherwise give CC a bounded reproduction, hypothesis test, counterexample, baseline, prototype, or measurement.
-- Re-route only for a real blocker, scope change, or new evidence. For difficult algorithms/modeling, visuals, critical bottlenecks, or ineffective repairs, read [capability boundaries](references/capability-boundaries.md).
+1. **派单**：确认权限、资料范围与预算，授权不明先问。用 `run_job` 显式设 `review=true`，长任务加 `background=true`。传唯一 `job_id`、可信项目绝对路径 `project_root`、根内 `cwd`、含范围的 `task`、非空 `acceptance`。保留原单。只在契约稳定、写入不重叠时[并行](references/handoff.md)。
+2. **执行**：CC 自行调查并按风险验证。Bug 先复现或用可靠失败证据，修改后同条件复验。要求把关键检查、实际结果或未测原因、证据位置写进 `summary`，自动审核只转交执行摘要，不带 `validation` 列表。
+3. **审核**：只审最终整合结果。由组合流程启动全新 CC 会话，已有有效裁决时不重复加审。默认只读，不改正式实现。需运行测试时显式指定 `verification` 快照、批准命令和可写测试路径；缺隔离则停。涉及权限、资金、不可逆数据变更或生产发布，在本次审核中补失败和回滚验证。
+4. **交接**：只报 Job ID、状态、变更、执行者自测、独立审核结论、证据及缺口。不要把只读审核说成实际跑过测试。
 
-## Dispatch
+## 例外
 
-Codex prepares the task context as needed, deciding whether to write documents and which ones; aim for CC to understand, implement and validate independently, without a fixed document checklist.
+- **后台、断线或返修**：用原 `job_id` 和 `cwd` [查本轮状态](references/handoff.md)。等待超时不等于失败，不能据此重派或取消。
+- **取消**：仅在授权后调用 `cancel_job`，按字段名传 `job_id`、`cwd`；`wait_sec` 仅指定等候秒数。只授权取消某阶段时必须传 `stage`（`execution` 或 `review`）。本次回执 `acknowledged` 和 `stopped` 均为真才算已停，不杀共享进程。
+- **返修**：`review=false` 不审核、不自动返修。仅 `review=true` 且明确授权才设 `repair_rounds>0`；审核 FAIL 后原会话修复、新会话再审。时间硬上限用 `budget_sec`，软阈值不取消任务。预算耗尽或缺必要权限、工具时报告阻塞，不绕过限制、不升档换供应商。
 
-Send only `job_id`, `cwd`, goal, allowed scope, material constraints, inaccessible facts/artifacts, and checkable acceptance; CC locates files. Request summary, changed/evidence paths, checks, and blockers—not code dumps, full logs, or hidden reasoning.
+按需查[运行时字段、预算与隔离](references/runtime-workflow.md)。
 
-Always pass `project_root` as the trusted active Codex workspace root or the explicitly selected project root. `cwd` must equal it or be inside it. Never infer it from the MCP process, guess it, or pass a drive root. It temporarily authorizes only that job even outside `ALLOWED_PROJECT_ROOTS`; review inherits it and continue cannot widen it.
+## 许可
 
-Tell the executor: **Run necessary validation proportional to scope/risk. For a Bug with unclear trigger or cause, reproduce before editing and rerun the same condition; an existing reliable failing test or clear error evidence already counts. Report exact checks and unverified outcomes; never claim an unrun check.**
-
-## Two assurance layers
-
-1. **Fresh CC-2 review:** default for substantive behavior or logic changes, whoever implemented them. Skip read-only work and truly mechanical behavior-preserving edits unless requested. Give the original task, acceptance, and scoped baseline; CC-2 uses Read/Grep/Glob only, cites actionable evidence, and never repairs.
-2. **Codex final acceptance:** always judge the user goal, constraints, evidence, findings, and deliverable state. Do not repeat routine tests/review; inspect deeper or run a key check only when evidence is missing or contradictory, review FAIL remains unresolved, risk is high, repair repeatedly failed, or the goal may be misunderstood.
-
-Executor validation is implementation, not a third review layer. Resume CC-1 for fixes or targeted runtime evidence, then use a fresh CC-2 for substantive changes.
-
-## Run and recover
-
-- Use `run_job(review=true)` for short, ready substantive packages; prefer `execute_task(background=true)` for unknown-scope work, long implementations or large tests. Submit once, then check `get_job_status` with spaced polls while doing independent work; QUEUED/RUNNING/EXECUTING is not success. After COMPLETED, decide fresh review by the rules above; background never reviews automatically. Use `review=false` only intentionally.
-- On timeout or lost response, call `get_job_status(job_id, cwd)` and inspect the workspace. Continue only when `execution_session_confirmed=true`; an allocated but unconfirmed session is not resumable. Retry a transient unconfirmed execution with a new job ID. Recover `REVIEW_INCOMPLETE` with a fresh `review_task` on the same job.
-- Never retry billing 402, authentication, invalid request, or protocol/invalid-output failures unchanged. Retry transient network, timeout, rate-limit, and provider 408/5xx/529 failures only a bounded number of times.
-- Use `continue_task` while evidence and causal progress advance. If the same failure persists, changes mask symptoms/create regressions, evidence stalls, or a material reasoning issue appears, Codex takes the minimum decisive part. Transport/tool failure is not model incapability.
-- A `job_id` stays bound to its exact task, acceptance, resolved `cwd`, and root; changed scope/root requires a new ID. Review is fresh; continue resumes only that job's confirmed CC-1 session. Use `run_jobs` only for independent packages with stable interfaces and disjoint writes.
-- Use `ping` only to diagnose MCP/SDK/CLI/buffer versions; it makes no provider call. Discover tools once. Preserve user model, permission, and safety restrictions; prompt scope is not an OS sandbox.
+本 Skill 受 [LICENSE](LICENSE) 2.0 与 [NOTICE](NOTICE) 约束：非商业源码公开，非 OSI 开源；商用需另行授权，对外分发或联网提供原版/改版须公开同许可对应源码。客户代码、秘密和独立成果不因此公开；第三方及有效旧授权独立保留。

@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,8 @@ VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 # Callback invoked with the earliest session id observed in the stream.
 SessionCallback = Callable[[str], Awaitable[None]]
+# Compact SDK activity callback: never receives transcript text or tool output.
+EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 # --- Prompts ----------------------------------------------------------------
 
@@ -73,6 +76,12 @@ tool is unavailable, output only this JSON (no Markdown):
 `status`: `COMPLETED`, `BLOCKED`, or `FAILED`; always include every field.
 """
 
+_RISK_RULE = """\
+Risk rule: if the change touches permissions/funds, irreversible data, or a
+production release, verify the key failure and rollback path; otherwise do not
+invent extra audit layers.
+"""
+
 _REVIEW_SYSTEM_APPEND = """\
 You are CC-2, a fresh independent reviewer. Judge the current project against
 the original task and every acceptance criterion; inspect code rather than
@@ -83,6 +92,7 @@ Use Read, Grep, and Glob only. Never use shell, external MCP tools, or write
 tools; never repair. If runtime evidence is insufficient, FAIL and name the
 smallest targeted check CC-1 should run. StructuredOutput is only for verdict.
 
+""" + _RISK_RULE + """
 Finish with StructuredOutput without duplicating it as assistant text. If that
 tool is unavailable, output only this JSON (no Markdown):
 
@@ -91,6 +101,44 @@ tool is unavailable, output only this JSON (no Markdown):
 `verdict`: `PASS` or `FAIL`. On FAIL, list unmet criteria and concrete file:line
 or observational evidence; on PASS, `unmet_criteria` is empty.
 """
+
+_REVIEW_VERIFICATION_APPEND = """\
+You are CC-2, a fresh independent reviewer. Judge the pinned snapshot against
+the original task and every acceptance criterion; inspect code rather than
+trusting completion claims. Check logic, boundaries, assumptions, regressions,
+scope/contract/safety, and whether reported validation supports the conclusion.
+
+The official implementation is protected and not writable. Work only inside the
+verification snapshot; use Read/Grep/Glob there. You may add or modify tests only
+under the declared writable paths. Never modify implementation source. Run only
+the caller-approved commands through mcp__verify__run (command_index); Bash,
+network tools, and tools outside the snapshot are denied. A changed official
+tree or out-of-scope implementation edit invalidates the review.
+
+""" + _RISK_RULE + """
+Finish with StructuredOutput without duplicating it as assistant text. If that
+tool is unavailable, output only this JSON (no Markdown):
+
+{"verdict": "PASS", "summary": "<one paragraph>", "unmet_criteria": ["..."], "evidence": ["..."]}
+
+`verdict`: `PASS` or `FAIL`. On FAIL, list unmet criteria and concrete file:line
+or observational evidence; on PASS, `unmet_criteria` is empty.
+"""
+
+
+def _verification_review_append(verification: Any) -> str:
+    labels = "\n".join(
+        f"- command_index {index}: {command.label}" for index, command in enumerate(verification.commands)
+    )
+    writable = ", ".join(verification.spec.writable_paths)
+    enforcement = verification.enforcement
+    return _REVIEW_VERIFICATION_APPEND + (
+        f"\nSnapshot: {verification.workspace}\n"
+        f"Enforcement: {enforcement}. Writable test paths: {writable}.\n"
+        f"Approved commands:\n{labels}\n"
+        "Report command_index, exit status, and the decisive evidence; do not "
+        "paste long logs. The snapshot is disposable evidence, not the official project.\n"
+    )
 
 _CONTINUE_PROMPT_TEMPLATE = """\
 REVIEWER / ORCHESTRATOR FEEDBACK:
@@ -126,6 +174,10 @@ class ExecutionResult:
     usage: Usage | None = None
     output_truncated: bool = False
     omitted: dict[str, int] = field(default_factory=dict)
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    reported_model: str | None = None
+    reported_provider: str | None = None
 
 
 @dataclass
@@ -141,6 +193,23 @@ class ReviewResult:
     usage: Usage | None = None
     output_truncated: bool = False
     omitted: dict[str, int] = field(default_factory=dict)
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    reported_model: str | None = None
+    reported_provider: str | None = None
+
+
+def _reported_metadata(result_msg: Any) -> tuple[str | None, str | None]:
+    """SDK-reported model/provider, or unknown; never probes the provider."""
+    usage = getattr(result_msg, "model_usage", None) if result_msg is not None else None
+    if not isinstance(usage, dict) or not usage:
+        return None, None
+    model = next((key for key in usage if isinstance(key, str) and key), None)
+    if model is None:
+        return None, None
+    entry = usage.get(model)
+    provider = entry.get("provider") if isinstance(entry, dict) else None
+    return model, provider if isinstance(provider, str) and provider else None
 
 
 # --- JSON extraction --------------------------------------------------------
@@ -331,6 +400,7 @@ class ClaudeRunner(ABC):
         session_id: str | None = None,
         job_id: str | None = None,
         on_session_id: SessionCallback | None = None,
+        on_event: EventCallback | None = None,
     ) -> ExecutionResult: ...
 
     @abstractmethod
@@ -346,6 +416,9 @@ class ClaudeRunner(ABC):
         session_id: str | None = None,
         job_id: str | None = None,
         on_session_id: SessionCallback | None = None,
+        effort: str | None = None,
+        verification: Any | None = None,
+        on_event: EventCallback | None = None,
     ) -> ReviewResult: ...
 
     @abstractmethod
@@ -360,6 +433,7 @@ class ClaudeRunner(ABC):
         timeout_sec: int,
         job_id: str | None = None,
         on_session_id: SessionCallback | None = None,
+        on_event: EventCallback | None = None,
     ) -> ExecutionResult: ...
 
 
@@ -409,23 +483,78 @@ class RealClaudeRunner(ClaudeRunner):
 
     def _review_options(
         self, *, cwd: str, model: str | None, job_id: str | None,
-        session_id: str | None = None,
+        session_id: str | None = None, effort: str | None = None,
+        verification: Any | None = None,
     ):
         from claude_agent_sdk import ClaudeAgentOptions
 
+        if verification is None:
+            return ClaudeAgentOptions(
+                system_prompt={"type": "preset", "preset": "claude_code", "append": _REVIEW_SYSTEM_APPEND},
+                cwd=cwd,
+                model=model,
+                effort=effort,
+                session_id=session_id,
+                allowed_tools=["Read", "Grep", "Glob"],  # read-only
+                disallowed_tools=[
+                    "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Task",
+                    "WebFetch", "WebSearch",
+                ],
+                permission_mode="dontAsk",
+                output_format=_REVIEW_OUTPUT_FORMAT,
+                max_buffer_size=self.max_buffer_size,  # see _exec_options
+                cli_path=self.cli_path,
+                stderr=make_claude_stderr_sink(log, job_id),
+            )
+
+        # Verification review: no Bash; every tool call passes through the
+        # PreToolUse policy; tests run only via the in-process approved runner.
+        from claude_agent_sdk import HookMatcher, create_sdk_mcp_server, tool
+        from .verification import _VERIFY_TOOL, build_pre_tool_hook
+
+        @tool(
+            "run",
+            "Run one caller-approved verification command by index; returns exit code and bounded output.",
+            {"command_index": int, "note": str},
+        )
+        async def run_verification(args):
+            try:
+                result = await verification.run_command(
+                    args.get("command_index"), args.get("note")
+                )
+            except MCPError as exc:
+                return {
+                    "content": [{"type": "text", "text": json.dumps(exc.to_dict())}],
+                    "is_error": True,
+                }
+            return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+
+        verify_server = create_sdk_mcp_server("verify", tools=[run_verification])
+        hook = build_pre_tool_hook(
+            verification.workspace, verification.spec.writable_paths,
+            len(verification.spec.commands),
+        )
         return ClaudeAgentOptions(
-            system_prompt={"type": "preset", "preset": "claude_code", "append": _REVIEW_SYSTEM_APPEND},
-            cwd=cwd,
+            system_prompt={
+                "type": "preset", "preset": "claude_code",
+                "append": _verification_review_append(verification),
+            },
+            cwd=str(verification.workspace),
             model=model,
+            effort=effort,
             session_id=session_id,
-            allowed_tools=["Read", "Grep", "Glob"],  # read-only
+            allowed_tools=["Read", "Grep", "Glob", "Write", "Edit", _VERIFY_TOOL, "run"],
             disallowed_tools=[
-                "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Task",
-                "WebFetch", "WebSearch",
+                "MultiEdit", "NotebookEdit", "Bash", "Task",
+                "WebFetch", "WebSearch", "KillShell",
             ],
             permission_mode="dontAsk",
+            mcp_servers={"verify": verify_server},
+            strict_mcp_config=True,
+            setting_sources=[],
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[hook])]},
             output_format=_REVIEW_OUTPUT_FORMAT,
-            max_buffer_size=self.max_buffer_size,  # see _exec_options
+            max_buffer_size=self.max_buffer_size,
             cli_path=self.cli_path,
             stderr=make_claude_stderr_sink(log, job_id),
         )
@@ -441,19 +570,35 @@ class RealClaudeRunner(ClaudeRunner):
         *,
         expected_session_id: str | None = None,
         stage: str = "execution",
+        on_event: EventCallback | None = None,
     ) -> tuple[Any, str, str | None, str | None]:
         """Consume the query stream.
 
         Returns ``(ResultMessage|None, text, observed_session_id, stream_error)``.
         Fresh sessions are preallocated by the server; observing that same id
         confirms a resumable transcript before a terminal result exists.
+        ``on_event`` receives only compact activity metadata: never text,
+        reasoning, tool input, or command output.
         """
-        from claude_agent_sdk import ResultMessage, TextBlock, query
+        from claude_agent_sdk import ResultMessage, TextBlock, ToolUseBlock, query
 
         collected: list[str] = []
         message_errors: list[str] = []
         result_msg = None
         session_seen: str | None = None
+
+        async def _emit(phase: str, last_tool: str | None = None) -> None:
+            if on_event is None:
+                return
+            # Server-side throttling keeps this to at most one compact DB write
+            # per second for an unchanged phase/tool. Repeated tool use refreshes
+            # last_event_at without sending input/output or a heartbeat request.
+            await on_event({
+                "phase": phase,
+                "last_tool": last_tool,
+                "last_event_at": time.time(),
+                "session_confirmed": session_seen is not None,
+            })
 
         async def _consume(stream) -> Any:
             nonlocal result_msg, session_seen
@@ -474,6 +619,7 @@ class RealClaudeRunner(ClaudeRunner):
                         session_seen = sid
                         if on_session_id is not None:
                             await on_session_id(sid)
+                        await _emit("starting")
                     elif sid != session_seen:
                         raise MCPError(
                             CLAUDE_PROTOCOL_ERROR,
@@ -483,13 +629,20 @@ class RealClaudeRunner(ClaudeRunner):
                 # ResultMessage is the terminal message.
                 if isinstance(msg, ResultMessage):
                     result_msg = msg
+                    await _emit("finishing")
                     continue
-                # AssistantMessage carries content blocks; collect text.
+                # AssistantMessage carries content blocks; collect text and
+                # publish only the current tool name (not its input/output).
                 content = getattr(msg, "content", None)
                 if isinstance(content, list):
                     for block in content:
                         if isinstance(block, TextBlock):
                             collected.append(block.text)
+                        elif isinstance(block, ToolUseBlock):
+                            await _emit("tool", getattr(block, "name", None))
+                task_tool = getattr(msg, "last_tool_name", None)
+                if task_tool:
+                    await _emit("task", str(task_tool))
                 message_error = getattr(msg, "error", None)
                 if message_error:
                     message_errors.append(str(message_error))
@@ -654,7 +807,7 @@ class RealClaudeRunner(ClaudeRunner):
 
     async def execute(
         self, *, task, cwd, acceptance, model, effort, timeout_sec,
-        session_id=None, job_id=None, on_session_id=None,
+        session_id=None, job_id=None, on_session_id=None, on_event=None,
     ) -> ExecutionResult:
         prompt = _TASK_PROMPT_TEMPLATE.format(
             task=task,
@@ -665,31 +818,39 @@ class RealClaudeRunner(ClaudeRunner):
             cwd=cwd, model=model, effort=effort, job_id=job_id,
             resume=None, session_id=session_id,
         )
-        return await self._execute_with(
+        result = await self._execute_with(
             prompt, options, timeout_sec, job_id, kind="execution",
             expected_session_id=session_id, on_session_id=on_session_id,
+            on_event=on_event,
         )
+        result.requested_model, result.requested_effort = model, effort
+        return result
 
-    async def continue_session(self, *, execution_session_id, feedback, cwd, model, effort, timeout_sec, job_id=None, on_session_id=None) -> ExecutionResult:
+    async def continue_session(self, *, execution_session_id, feedback, cwd, model, effort, timeout_sec, job_id=None, on_session_id=None, on_event=None) -> ExecutionResult:
         prompt = _CONTINUE_PROMPT_TEMPLATE.format(feedback=feedback)
         options = self._exec_options(
             cwd=cwd, model=model, effort=effort, job_id=job_id,
             resume=execution_session_id, session_id=None,
         )
-        return await self._execute_with(
+        result = await self._execute_with(
             prompt, options, timeout_sec, job_id, kind="execution",
             expected_session_id=execution_session_id, on_session_id=on_session_id,
+            on_event=on_event,
         )
+        result.requested_model, result.requested_effort = model, effort
+        return result
 
     async def _execute_with(
         self, prompt, options, timeout_sec, job_id, kind,
-        *, expected_session_id=None, on_session_id=None,
+        *, expected_session_id=None, on_session_id=None, on_event=None,
+        requested_model=None, requested_effort=None,
     ) -> ExecutionResult:
         log.info("claude %s start job=%s", kind, job_id)
         try:
             result_msg, text, stream_session, stream_error = await self._run_query(
                 prompt, options, timeout_sec, on_session_id,
                 expected_session_id=expected_session_id, stage=kind,
+                on_event=on_event,
             )
         except MCPError as exc:
             log.warning("claude %s error job=%s code=%s", kind, job_id, exc.code)
@@ -713,6 +874,7 @@ class RealClaudeRunner(ClaudeRunner):
         session_id = stream_session or expected_session_id or (getattr(result_msg, "session_id", None) if result_msg else None)
         session_confirmed = stream_session is not None
         usage = extract_usage(result_msg) if result_msg is not None else None
+        reported_model, reported_provider = _reported_metadata(result_msg)
 
         diagnostic = "\n".join(part for part in (text, stream_error or "") if part)
         classified = self._classify_error(
@@ -799,11 +961,14 @@ class RealClaudeRunner(ClaudeRunner):
             files_changed=files_changed,
             validation=validation,
             usage=usage,
+            reported_model=reported_model,
+            reported_provider=reported_provider,
         )
 
     async def review(
         self, *, original_task, acceptance, cwd, execution_summary, model,
         timeout_sec, session_id=None, job_id=None, on_session_id=None,
+        effort=None, verification=None, on_event=None,
     ) -> ReviewResult:
         execution_line = f"EXECUTOR REPORTED:\n{execution_summary}\n" if execution_summary else ""
         prompt = _REVIEW_PROMPT_TEMPLATE.format(
@@ -813,12 +978,14 @@ class RealClaudeRunner(ClaudeRunner):
         )
         options = self._review_options(
             cwd=cwd, model=model, job_id=job_id, session_id=session_id,
+            effort=effort, verification=verification,
         )
-        log.info("claude review start job=%s", job_id)
+        log.info("claude review start job=%s verification=%s", job_id,
+                 getattr(verification, "enforcement", None))
         try:
             result_msg, text, stream_session, stream_error = await self._run_query(
                 prompt, options, timeout_sec, on_session_id,
-                expected_session_id=session_id, stage="review",
+                expected_session_id=session_id, stage="review", on_event=on_event,
             )
         except MCPError as exc:
             sid = (exc.details or {}).get("session_id") or session_id
@@ -841,6 +1008,7 @@ class RealClaudeRunner(ClaudeRunner):
         session_id = stream_session or session_id or (getattr(result_msg, "session_id", None) if result_msg else None)
         session_confirmed = stream_session is not None
         usage = extract_usage(result_msg) if result_msg is not None else None
+        reported_model, reported_provider = _reported_metadata(result_msg)
 
         diagnostic = "\n".join(part for part in (text, stream_error or "") if part)
         classified = self._classify_error(
@@ -944,6 +1112,10 @@ class RealClaudeRunner(ClaudeRunner):
             unmet_criteria=unmet_criteria,
             evidence=evidence,
             usage=usage,
+            requested_model=model,
+            requested_effort=effort,
+            reported_model=reported_model,
+            reported_provider=reported_provider,
         )
 
 
@@ -973,27 +1145,40 @@ class FakeClaudeRunner(ClaudeRunner):
         if on_session_id is not None:
             await on_session_id(session_id)
 
+    async def _emit_event(self, on_event, phase: str, tool: str | None = None) -> None:
+        if on_event is not None:
+            await on_event({
+                "phase": phase, "last_tool": tool, "last_event_at": time.time(),
+                "session_confirmed": True,
+            })
+
     async def execute(
         self, *, task, cwd, acceptance, model, effort, timeout_sec,
-        session_id=None, job_id=None, on_session_id=None,
+        session_id=None, job_id=None, on_session_id=None, on_event=None,
     ) -> ExecutionResult:
-        self.calls.append(("execute", {"task": task, "cwd": cwd, "job_id": job_id}))
+        self.calls.append(("execute", {"task": task, "cwd": cwd, "job_id": job_id,
+                                       "model": model, "effort": effort}))
         mode = self.execute_mode
         if mode == "timeout":
             raise MCPError(TASK_TIMEOUT, "fake timeout", retryable=True)
         if mode == "slow":
+            await self._emit_event(on_event, "starting")
+            await self._emit_event(on_event, "tool", "FakeTool")
             await asyncio.sleep(30)
             return ExecutionResult(status="COMPLETED", session_id=self._next_session_id(), summary="slow completed")
         if mode == "failure":
             sid = session_id or self._next_session_id()
             await self._emit_session(on_session_id, sid)
-            return ExecutionResult(status="FAILED", session_id=sid, session_confirmed=True, error=MCPError(CLAUDE_SESSION_ERROR, "fake failure", retryable=True))
+            return ExecutionResult(status="FAILED", session_id=sid, session_confirmed=True, error=MCPError(CLAUDE_SESSION_ERROR, "fake failure", retryable=True), requested_model=model, requested_effort=effort)
         if mode == "blocked":
             sid = session_id or self._next_session_id()
             await self._emit_session(on_session_id, sid)
-            return ExecutionResult(status="BLOCKED", completed=True, session_id=sid, session_confirmed=True, summary="fake blocked")
+            return ExecutionResult(status="BLOCKED", completed=True, session_id=sid, session_confirmed=True, summary="fake blocked", requested_model=model, requested_effort=effort)
         sid = session_id or self._next_session_id()
         await self._emit_session(on_session_id, sid)
+        await self._emit_event(on_event, "starting")
+        await self._emit_event(on_event, "tool", "FakeTool")
+        await self._emit_event(on_event, "finishing")
         return ExecutionResult(
             status="COMPLETED",
             completed=True,
@@ -1002,22 +1187,28 @@ class FakeClaudeRunner(ClaudeRunner):
             summary="fake completed",
             files_changed=["fake/file.py"],
             validation=["fake test passed"],
+            requested_model=model,
+            requested_effort=effort,
         )
 
     async def review(
         self, *, original_task, acceptance, cwd, execution_summary, model,
         timeout_sec, session_id=None, job_id=None, on_session_id=None,
+        effort=None, verification=None, on_event=None,
     ) -> ReviewResult:
-        self.calls.append(("review", {"job_id": job_id}))
+        self.calls.append(("review", {"job_id": job_id, "model": model, "effort": effort,
+                                      "verification": getattr(verification, "spec", None)}))
         mode = self.review_mode
         if mode == "timeout":
             raise MCPError(TASK_TIMEOUT, "fake review timeout", retryable=True)
         if mode == "slow":
+            await self._emit_event(on_event, "starting")
             await asyncio.sleep(30)
             return ReviewResult(status="PASS", session_id=self._next_session_id(), summary="slow pass")
         if mode == "review_fail":
             sid = session_id or self._next_session_id()
             await self._emit_session(on_session_id, sid)
+            await self._emit_event(on_event, "tool", "FakeReviewTool")
             return ReviewResult(
                 status="FAIL",
                 completed=True,
@@ -1026,9 +1217,12 @@ class FakeClaudeRunner(ClaudeRunner):
                 summary="fake fail",
                 unmet_criteria=["criterion A not met"],
                 evidence=["evidence.py:10"],
+                requested_model=model,
+                requested_effort=effort,
             )
         sid = session_id or self._next_session_id()
         await self._emit_session(on_session_id, sid)
+        await self._emit_event(on_event, "tool", "FakeReviewTool")
         return ReviewResult(
             status="PASS",
             completed=True,
@@ -1037,23 +1231,29 @@ class FakeClaudeRunner(ClaudeRunner):
             summary="fake pass",
             unmet_criteria=[],
             evidence=["all good"],
+            requested_model=model,
+            requested_effort=effort,
         )
 
-    async def continue_session(self, *, execution_session_id, feedback, cwd, model, effort, timeout_sec, job_id=None, on_session_id=None) -> ExecutionResult:
-        self.calls.append(("continue", {"execution_session_id": execution_session_id, "job_id": job_id}))
+    async def continue_session(self, *, execution_session_id, feedback, cwd, model, effort, timeout_sec, job_id=None, on_session_id=None, on_event=None) -> ExecutionResult:
+        self.calls.append(("continue", {"execution_session_id": execution_session_id, "job_id": job_id,
+                                        "model": model, "effort": effort}))
         mode = self.execute_mode
         if mode == "timeout":
             raise MCPError(TASK_TIMEOUT, "fake continue timeout", retryable=True)
         if mode == "slow":
+            await self._emit_event(on_event, "starting")
             await asyncio.sleep(30)
             return ExecutionResult(status="COMPLETED", session_id=execution_session_id, summary="slow continue completed")
         if mode == "failure":
             await self._emit_session(on_session_id, execution_session_id)
-            return ExecutionResult(status="FAILED", session_id=execution_session_id, session_confirmed=True, error=MCPError(CLAUDE_SESSION_ERROR, "fake continue failure", retryable=True))
+            return ExecutionResult(status="FAILED", session_id=execution_session_id, session_confirmed=True, error=MCPError(CLAUDE_SESSION_ERROR, "fake continue failure", retryable=True), requested_model=model, requested_effort=effort)
         if mode == "blocked":
             await self._emit_session(on_session_id, execution_session_id)
-            return ExecutionResult(status="BLOCKED", completed=True, session_id=execution_session_id, session_confirmed=True, summary="fake blocked after continue")
+            return ExecutionResult(status="BLOCKED", completed=True, session_id=execution_session_id, session_confirmed=True, summary="fake blocked after continue", requested_model=model, requested_effort=effort)
         await self._emit_session(on_session_id, execution_session_id)
+        await self._emit_event(on_event, "starting")
+        await self._emit_event(on_event, "finishing")
         return ExecutionResult(
             status="COMPLETED",
             completed=True,
@@ -1062,4 +1262,6 @@ class FakeClaudeRunner(ClaudeRunner):
             summary="fake completed after continue",
             files_changed=["fake/file.py"],
             validation=["fake test passed"],
+            requested_model=model,
+            requested_effort=effort,
         )

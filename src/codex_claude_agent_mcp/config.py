@@ -60,6 +60,13 @@ class Config:
     # Explicit test/development escape hatch. ``from_env`` never enables it:
     # production requires either a job-scoped root or a matching long-term root.
     allow_any_cwd: bool = False
+    wait_max_sec: int = 30
+    verification_dir: Path = field(
+        default_factory=lambda: Path.home() / ".codex-claude-agent-mcp" / "verification"
+    )
+    verification_max_files: int = 20000
+    verification_output_chars: int = 4000
+    verification_max_log_bytes: int = 1_000_000
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -104,6 +111,21 @@ class Config:
         models_raw = os.environ.get("ALLOWED_MODELS", "")
         allowed_models = [m.strip() for m in models_raw.split(",") if m.strip()]
 
+        wait_max_sec = int(os.environ.get("MCP_WAIT_MAX_SEC", "30"))
+        if wait_max_sec < 1:
+            raise ValueError("MCP_WAIT_MAX_SEC must be >= 1")
+        verification_raw = os.environ.get("VERIFICATION_DIR", "")
+        verification_dir = (
+            Path(verification_raw).expanduser().resolve()
+            if verification_raw.strip()
+            else Path.home() / ".codex-claude-agent-mcp" / "verification"
+        )
+        verification_max_files = int(os.environ.get("VERIFICATION_MAX_FILES", "20000"))
+        verification_output_chars = int(os.environ.get("VERIFICATION_OUTPUT_CHARS", "4000"))
+        verification_max_log_bytes = int(os.environ.get("VERIFICATION_MAX_LOG_BYTES", "1000000"))
+        if verification_max_files < 1 or verification_output_chars < 100 or verification_max_log_bytes < 1000:
+            raise ValueError("verification limits must be positive (output_chars >= 100, log_bytes >= 1000)")
+
         return cls(
             max_concurrency=max_concurrency,
             default_task_timeout_sec=default_timeout,
@@ -114,6 +136,11 @@ class Config:
             allowed_roots=allowed_roots,
             allowed_models=allowed_models,
             allow_any_cwd=allow_any_cwd,
+            wait_max_sec=wait_max_sec,
+            verification_dir=verification_dir,
+            verification_max_files=verification_max_files,
+            verification_output_chars=verification_output_chars,
+            verification_max_log_bytes=verification_max_log_bytes,
         )
 
     # -- validation ----------------------------------------------------------
@@ -230,6 +257,13 @@ class Config:
         if timeout_sec < 1:
             raise MCPError(INVALID_ARGUMENT, "timeout_sec must be >= 1", details={"field": "timeout_sec"})
         return min(timeout_sec, self.max_task_timeout_sec)
+
+    def clamp_wait(self, wait_sec: int | None) -> int:
+        if wait_sec is None:
+            return 0
+        if wait_sec < 0:
+            raise MCPError(INVALID_ARGUMENT, "wait_sec must be >= 0", details={"field": "wait_sec"})
+        return min(wait_sec, self.wait_max_sec)
 
 
 _config: Config | None = None

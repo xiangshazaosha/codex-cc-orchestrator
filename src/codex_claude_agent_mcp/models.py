@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 from .usage import Usage, JobUsage
 from .compact import compact_payload, compact_error
@@ -27,6 +27,7 @@ FeedbackText = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 CriteriaRequired = Annotated[list[Criterion], Field(min_length=1)]
 PositiveSeconds = Annotated[int, Field(ge=1)]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+NonNegativeRounds = Annotated[int, Field(ge=0, le=20)]
 
 
 # --- Error ------------------------------------------------------------------
@@ -57,6 +58,60 @@ _PROJECT_ROOT_DESC = (
 ProjectRoot = Annotated[PathText, Field(description=_PROJECT_ROOT_DESC)]
 
 
+class VerificationCommand(BaseModel):
+    """One caller-approved verification command, executed without a shell."""
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] = "check"
+    argv: Annotated[list[str], Field(min_length=1, max_length=100)]
+    timeout_sec: PositiveSeconds = 600
+
+    @field_validator("argv")
+    @classmethod
+    def _argv_items(cls, value: list[str]) -> list[str]:
+        if any(not isinstance(item, str) or not item or len(item) > 8000 or "\x00" in item for item in value):
+            raise ValueError("argv items must be non-empty strings without NUL bytes")
+        return value
+
+
+class VerificationSpec(BaseModel):
+    """Opt-in reviewer runtime verification against a pinned snapshot.
+
+    ``tool`` mode enforces the verification boundary through SDK PreToolUse
+    policy plus an MCP-owned command runner. ``strict`` additionally requires an
+    OS sandbox for the approved commands and fails closed when unavailable.
+    """
+    mode: Literal["tool", "strict"] = "tool"
+    commands: Annotated[list[VerificationCommand], Field(min_length=1, max_length=20)]
+    writable_paths: Annotated[list[str], Field(min_length=1, max_length=50)] = Field(
+        ..., description="Relative path patterns the reviewer may write (usually test paths)."
+    )
+    env: dict[str, str] = Field(default_factory=dict)
+    include_sensitive: bool = False
+    max_runs: Annotated[int, Field(ge=1, le=100)] = 20
+
+    @field_validator("writable_paths")
+    @classmethod
+    def _relative_patterns(cls, value: list[str]) -> list[str]:
+        result: list[str] = []
+        for pattern in value:
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError("writable_paths entries must be non-empty")
+            normalized = pattern.strip().replace("\\", "/")
+            if normalized.startswith("/") or ".." in normalized.split("/"):
+                raise ValueError("writable_paths must be relative and may not contain '..'")
+            result.append(normalized)
+        return result
+
+    @field_validator("env")
+    @classmethod
+    def _env_bounds(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 30:
+            raise ValueError("verification env supports at most 30 entries")
+        for key, item in value.items():
+            if not key or len(key) > 100 or len(item) > 4000 or "\x00" in key or "\x00" in item:
+                raise ValueError("invalid verification env entry")
+        return value
+
+
 class ExecuteTaskInput(BaseModel):
     background: bool = False
     job_id: JobId = Field(..., description="Stable identifier for this job within the MCP instance.")
@@ -67,6 +122,9 @@ class ExecuteTaskInput(BaseModel):
     model: str | None = Field(None, description="Claude model override.")
     effort: Effort | None = Field(None, description="Reasoning effort: low|medium|high|xhigh|max.")
     timeout_sec: PositiveSeconds = Field(3600, description="Per-task timeout in seconds.")
+    soft_timeout_sec: PositiveSeconds | None = Field(
+        None, description="Non-destructive soft indication threshold; never cancels the task."
+    )
 
 
 class ReviewTaskInput(BaseModel):
@@ -77,7 +135,13 @@ class ReviewTaskInput(BaseModel):
     project_root: ProjectRoot | None = None
     execution_summary: str | None = None
     model: str | None = None
+    effort: Effort | None = None
     timeout_sec: PositiveSeconds = 3600
+    soft_timeout_sec: PositiveSeconds | None = None
+    background: bool = False
+    verification: VerificationSpec | None = Field(
+        None, description="Opt-in pinned snapshot; absent means read-only inspection (no runtime tests)."
+    )
 
 
 class ContinueTaskInput(BaseModel):
@@ -90,6 +154,8 @@ class ContinueTaskInput(BaseModel):
     model: str | None = None
     effort: Effort | None = None
     timeout_sec: PositiveSeconds = 3600
+    soft_timeout_sec: PositiveSeconds | None = None
+    background: bool = False
 
 
 class RunJobInput(BaseModel):
@@ -101,7 +167,20 @@ class RunJobInput(BaseModel):
     review: bool = False
     model: str | None = None
     effort: Effort | None = None
+    review_model: str | None = Field(None, description="Review model; inherits model when omitted.")
+    review_effort: Effort | None = Field(None, description="Review effort; inherits effort when omitted.")
     timeout_sec: PositiveSeconds = 3600
+    budget_sec: PositiveSeconds | None = Field(
+        None, description="Hard overall wall-clock budget for this workflow; no new stage starts past it."
+    )
+    soft_budget_sec: PositiveSeconds | None = Field(
+        None, description="Soft overall budget; recorded as an indication, never cancels work."
+    )
+    repair_rounds: NonNegativeRounds = Field(
+        0, description="Explicit opt-in bounded repair cycles after a fresh-review FAIL."
+    )
+    verification: VerificationSpec | None = None
+    background: bool = False
 
 
 class JobSpec(BaseModel):
@@ -114,7 +193,13 @@ class JobSpec(BaseModel):
     review: bool = False
     model: str | None = None
     effort: Effort | None = None
+    review_model: str | None = None
+    review_effort: Effort | None = None
     timeout_sec: PositiveSeconds = 3600
+    budget_sec: PositiveSeconds | None = None
+    soft_budget_sec: PositiveSeconds | None = None
+    repair_rounds: NonNegativeRounds = 0
+    verification: VerificationSpec | None = None
 
 
 class RunJobsInput(BaseModel):
@@ -122,6 +207,7 @@ class RunJobsInput(BaseModel):
     max_concurrency: Annotated[int, Field(ge=1)] | None = Field(
         None, description="Override per-process concurrency for this batch."
     )
+    background: bool = False
 
 
 # --- Results ----------------------------------------------------------------
@@ -143,6 +229,68 @@ class WorkerResult(BaseModel):
         return result
 
 
+class StageMeta(BaseModel):
+    """Requested values plus SDK-reported observations; unknown stays null."""
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    reported_model: str | None = None
+    reported_provider: str | None = None
+    metadata_source: Literal["sdk_result", "unknown"] = "unknown"
+
+
+class ActivityInfo(BaseModel):
+    """Compact SDK activity; activity is not a measure of progress."""
+    phase: str | None = None
+    last_tool: str | None = None
+    last_event_at: float | None = None
+    session_confirmed: bool = False
+    note: str = "activity_is_not_progress"
+
+
+class BudgetInfo(BaseModel):
+    hard_budget_sec: int | None = None
+    soft_budget_sec: int | None = None
+    hard_deadline_at: float | None = None
+    soft_deadline_at: float | None = None
+    stage_deadline_at: float | None = None
+    budget_exhausted: bool = False
+    soft_budget_exceeded: bool = False
+
+
+class CancelInfo(BaseModel):
+    request_id: str | None = None
+    stage: str | None = None
+    state: str | None = None  # REQUESTED | ACKNOWLEDGED | ALREADY_TERMINAL | NONE
+    requested_at: float | None = None
+    acknowledged_at: float | None = None
+    acknowledged_by: str | None = None
+    stopped: bool = False
+    reason: str | None = None
+
+
+class VerificationInfo(BaseModel):
+    status: str = "not_requested"  # not_requested | prepared | unsupported | failed | integrity_failed
+    mode: str | None = None
+    enforcement: str | None = None  # read_only_tools | sdk_tool_policy | os:<mechanism>
+    copy_path: str | None = None
+    evidence_path: str | None = None
+    snapshot_sha256: str | None = None
+    commands: int = 0
+    runs: int = 0
+    max_runs: int | None = None
+    official_unchanged: bool | None = None
+    implementation_unchanged: bool | None = None
+    unsupported_reason: str | None = None
+
+
+class RepairInfo(BaseModel):
+    enabled: bool = False
+    max_rounds: int = 0
+    rounds_used: int = 0
+    stop_reason: str | None = None
+    last_review_status: str | None = None
+
+
 class ExecuteTaskResult(WorkerResult):
     usage: Usage | None = None
     output_truncated: bool = False
@@ -155,6 +303,10 @@ class ExecuteTaskResult(WorkerResult):
     summary: str | None = None
     files_changed: list[str] = Field(default_factory=list)
     validation: list[str] = Field(default_factory=list)
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    reported_model: str | None = None
+    reported_provider: str | None = None
     error: ErrorInfo | None = None
 
 
@@ -173,6 +325,11 @@ class ReviewTaskResult(WorkerResult):
     review_completed: bool = False
     unmet_criteria: list[str] | None = None
     evidence: list[str] | None = None
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    reported_model: str | None = None
+    reported_provider: str | None = None
+    verification: VerificationInfo | None = None
     error: ErrorInfo | None = None
 
 
@@ -188,11 +345,15 @@ class ContinueTaskResult(WorkerResult):
     summary: str | None = None
     files_changed: list[str] = Field(default_factory=list)
     validation: list[str] = Field(default_factory=list)
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    reported_model: str | None = None
+    reported_provider: str | None = None
     error: ErrorInfo | None = None
 
 
 class RunJobResult(BaseModel):
-    """Combined execute (+optional review) result for run_job."""
+    """Combined execute (+optional bounded repair/review) result for run_job."""
     job_id: str
     execution: ExecuteTaskResult
     review: ReviewTaskResult | None = None
@@ -200,6 +361,8 @@ class RunJobResult(BaseModel):
     # Additive per-stage mirrors of the nested result statuses.
     execution_status: str | None = None
     review_status: str | None = None
+    repair: RepairInfo | None = None
+    budget: BudgetInfo | None = None
     error: ErrorInfo | None = None
 
 
@@ -222,6 +385,7 @@ class JobStatusResult(BaseModel):
     omitted: dict[str, int] = Field(default_factory=dict)
     job_id: str
     found: bool = False
+    cursor: int = 0
     usage: JobUsage | None = None
     execution_result: ExecuteTaskResult | None = None
     review_result: ReviewTaskResult | None = None
@@ -236,8 +400,51 @@ class JobStatusResult(BaseModel):
     review_summary: str | None = None
     execution_error: ErrorInfo | None = None
     review_error: ErrorInfo | None = None
+    execution_meta: StageMeta | None = None
+    review_meta: StageMeta | None = None
+    activity: ActivityInfo | None = None
+    budget: BudgetInfo | None = None
+    cancel: CancelInfo | None = None
+    repair: RepairInfo | None = None
+    verification: VerificationInfo | None = None
     created_at: float | None = None
     updated_at: float | None = None
+    error: ErrorInfo | None = None
+
+
+class WaitJobResult(BaseModel):
+    """Compact bounded wait result. A timeout/silence is not cancellation."""
+    job_id: str
+    found: bool = False
+    changed: bool = False
+    terminal: bool = False
+    timed_out: bool = False
+    cursor: int = 0
+    status: str | None = None
+    execution_status: str | None = None
+    review_status: str | None = None
+    activity: ActivityInfo | None = None
+    budget: BudgetInfo | None = None
+    cancel: CancelInfo | None = None
+    repair: RepairInfo | None = None
+    execution_result: ExecuteTaskResult | None = None
+    review_result: ReviewTaskResult | None = None
+    error: ErrorInfo | None = None
+
+
+class CancelJobResult(BaseModel):
+    """Cancel request state; ``stopped`` is true only after owner cleanup/ack."""
+    job_id: str
+    request_id: str | None = None
+    stage: str | None = None
+    state: str | None = None
+    requested: bool = False
+    acknowledged: bool = False
+    stopped: bool = False
+    owner_alive: bool | None = None
+    cursor: int = 0
+    status: str | None = None
+    activity: ActivityInfo | None = None
     error: ErrorInfo | None = None
 
 
@@ -254,3 +461,6 @@ class PingResult(BaseModel):
     cli_path: str | None = None
     cli_version: str | None = None
     max_buffer_size: int = 0
+    wait_max_sec: int = 30
+    verification_tool_policy: bool = True
+    verification_os_isolation: str | None = None
